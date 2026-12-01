@@ -4,7 +4,24 @@
       "projectsV2": {
         "nodes": [
           {
-            "id": "PVT_project1"
+            "id": "PVT_project1",
+            "field": {
+              "id": "PVTSSF_status1",
+              "options": [
+                {
+                  "id": "opt_todo",
+                  "name": "Todo"
+                },
+                {
+                  "id": "opt_progress",
+                  "name": "In Progress"
+                },
+                {
+                  "id": "opt_done",
+                  "name": "Done"
+                }
+              ]
+            }
           }
         ]
       },

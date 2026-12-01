@@ -3,7 +3,7 @@ use gpui_kit::{AppContext as _, Context, Window};
 
 use super::AppView;
 use crate::model::{Selection, Task, TaskId, TaskKind, View, WorkspaceId};
-use crate::provider::{self, Column, Issue, MergeRequest, ReviewThread};
+use crate::provider::{self, BoardMove, Issue, MergeRequest, ReviewThread};
 use crate::ui::dialogs::{self, TextPrompt};
 use crate::ui::{notify_error, state};
 use crate::{paths, worktree};
@@ -66,7 +66,7 @@ impl AppView {
         let claim = cx.background_spawn(async move {
             let provider = provider::for_repo(&repo_path)?;
             provider.assign_to_me(id)?;
-            provider.move_issue(id, Column::InProgress)
+            provider.move_issue(id, BoardMove::InProgress)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = claim.await;

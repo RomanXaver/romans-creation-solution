@@ -11,13 +11,11 @@ use gpui_kit::{
 };
 
 use crate::paths;
-use crate::provider::{
-    self, BoardSetup, Column, Issue, IssueDetail, Label, cache, fill_label_colors,
-};
+use crate::provider::{self, Board, Issue, IssueDetail, Label, cache, fill_label_colors};
 use crate::theme::black_or_white_on;
-use crate::ui::{Glow as _, dialogs, error_banner, muted, show_error};
+use crate::ui::{Glow as _, error_banner, muted, show_error};
 
-const ISSUES_KEY: &str = "issues";
+const BOARD_KEY: &str = "board";
 const PANEL_WIDTH: f32 = 420.;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,8 +27,7 @@ pub enum BoardEvent {
 pub struct BoardView {
     repo_path: PathBuf,
     repo: String,
-    issues: Vec<Issue>,
-    missing_labels: bool,
+    board: Board,
     loading: bool,
     fetched: bool,
     error: Option<SharedString>,
@@ -40,7 +37,6 @@ pub struct BoardView {
     _cache_task: Task<()>,
     refresh_task: Task<()>,
     detail_task: Task<()>,
-    labels_task: Task<()>,
 }
 
 impl BoardView {
@@ -51,23 +47,21 @@ impl BoardView {
         cx: &mut Context<Self>,
     ) -> Self {
         let dir = paths::provider_cache_dir(&repo);
-        let cached =
-            cx.background_spawn(async move { cache::load::<Vec<Issue>>(&dir, ISSUES_KEY) });
+        let cached = cx.background_spawn(async move { cache::load::<Board>(&dir, BOARD_KEY) });
         let cache_task = cx.spawn_in(window, async move |this, cx| {
-            let issues = cached.await;
+            let board = cached.await;
             let _ = this.update(cx, |this, cx| {
                 if this.fetched {
                     return;
                 }
-                this.issues = issues.unwrap_or_default();
+                this.board = board.unwrap_or_default();
                 cx.notify();
             });
         });
         let mut view = Self {
             repo_path,
             repo,
-            issues: Vec::new(),
-            missing_labels: false,
+            board: Board::default(),
             loading: false,
             fetched: false,
             error: None,
@@ -77,7 +71,6 @@ impl BoardView {
             _cache_task: cache_task,
             refresh_task: Task::ready(()),
             detail_task: Task::ready(()),
-            labels_task: Task::ready(()),
         };
         view.refresh(window, cx);
         view
@@ -89,20 +82,18 @@ impl BoardView {
         let repo = self.repo_path.clone();
         let dir = paths::provider_cache_dir(&self.repo);
         let fetch = cx.background_spawn(async move {
-            let provider = provider::for_repo(&repo)?;
-            let setup = provider.board_setup()?;
-            let issues = provider.issues()?;
-            if let Err(err) = cache::save(&dir, ISSUES_KEY, &issues) {
-                log::warn!("could not cache the issues: {err:#}");
+            let board = provider::for_repo(&repo)?.board()?;
+            if let Err(err) = cache::save(&dir, BOARD_KEY, &board) {
+                log::warn!("could not cache the board: {err:#}");
             }
-            anyhow::Ok((setup, issues))
+            anyhow::Ok(board)
         });
         self.refresh_task = cx.spawn_in(window, async move |this, cx| {
             let result = fetch.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.loading = false;
                 match result {
-                    Ok((setup, issues)) => this.install(setup, issues),
+                    Ok(board) => this.install(board),
                     Err(err) => show_error(
                         &mut this.error,
                         format!("Could not load the board: {err:#}"),
@@ -115,51 +106,18 @@ impl BoardView {
         });
     }
 
-    fn install(&mut self, setup: BoardSetup, issues: Vec<Issue>) {
+    fn install(&mut self, board: Board) {
         self.fetched = true;
         self.error = None;
-        self.missing_labels = matches!(setup, BoardSetup::MissingLabels(_));
-        self.issues = issues;
+        self.board = board;
         if self.selected_issue().is_none() {
             self.close_issue();
         }
     }
 
-    fn confirm_create_labels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.entity().downgrade();
-        dialogs::open_confirm_dialog(
-            "Create workflow labels?".into(),
-            "This adds the labels for the six board columns to the GitLab project.",
-            "Create labels",
-            window,
-            cx,
-            move |window, cx| {
-                let _ = view.update(cx, |this, cx| this.create_labels(window, cx));
-            },
-        );
-    }
-
-    fn create_labels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let repo = self.repo_path.clone();
-        let creation =
-            cx.background_spawn(async move { provider::for_repo(&repo)?.create_board_labels() });
-        self.labels_task = cx.spawn_in(window, async move |this, cx| {
-            let result = creation.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(()) => this.refresh(window, cx),
-                Err(err) => show_error(
-                    &mut this.error,
-                    format!("Could not create the labels: {err:#}"),
-                    window,
-                    cx,
-                ),
-            });
-        });
-    }
-
     fn selected_issue(&self) -> Option<&Issue> {
         let id = self.selected?;
-        self.issues.iter().find(|issue| issue.id == id)
+        self.board.issues.iter().find(|issue| issue.id == id)
     }
 
     fn open_issue(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -176,7 +134,8 @@ impl BoardView {
                 }
                 match result {
                     Ok(mut detail) => {
-                        if let Some(listed) = this.issues.iter().find(|issue| issue.id == id) {
+                        if let Some(listed) = this.board.issues.iter().find(|issue| issue.id == id)
+                        {
                             detail.issue.labels =
                                 fill_label_colors(detail.issue.labels, &listed.labels);
                         }
@@ -224,7 +183,7 @@ impl BoardView {
                     .child(format!("#{id}")),
             )
             .child(div().text_sm().child(issue.title.clone()))
-            .children(label_chips(&issue.labels, cx))
+            .children(label_chips(issue, cx))
             .when(!issue.assignees.is_empty(), |this| {
                 this.child(
                     div()
@@ -238,8 +197,9 @@ impl BoardView {
             .into_any_element()
     }
 
-    fn render_column(&self, column: Column, cx: &Context<Self>) -> AnyElement {
+    fn render_column(&self, index: usize, column: &str, cx: &Context<Self>) -> AnyElement {
         let cards = self
+            .board
             .issues
             .iter()
             .filter(|issue| issue.column == column)
@@ -262,7 +222,7 @@ impl BoardView {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .truncate()
-                            .child(column.title()),
+                            .child(column.to_string()),
                     )
                     .child(
                         div()
@@ -273,7 +233,7 @@ impl BoardView {
             )
             .child(
                 v_flex()
-                    .id(column.title())
+                    .id(("board-column", index))
                     .flex_1()
                     .min_h_0()
                     .px_2()
@@ -327,7 +287,7 @@ impl BoardView {
                         .child(format!("Assigned to {}", issue.assignees.join(", "))),
                 )
             })
-            .children(label_chips(&issue.labels, cx))
+            .children(label_chips(issue, cx))
             .child(
                 h_flex()
                     .pt_2()
@@ -385,10 +345,15 @@ fn heading(text: &'static str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn label_chips(labels: &[Label], cx: &App) -> Option<AnyElement> {
-    let chips: Vec<AnyElement> = labels
+fn shown_labels(issue: &Issue) -> impl Iterator<Item = &Label> {
+    issue
+        .labels
         .iter()
-        .filter(|label| !label.is_workflow())
+        .filter(|label| label.name != issue.column)
+}
+
+fn label_chips(issue: &Issue, cx: &App) -> Option<AnyElement> {
+    let chips: Vec<AnyElement> = shown_labels(issue)
         .map(|label| label_chip(label, cx))
         .collect();
     if chips.is_empty() {
@@ -500,7 +465,13 @@ impl Render for BoardView {
                     .glow(cx)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(BoardEvent::NewTask))),
             );
-        let columns = Column::ALL.map(|column| self.render_column(column, cx));
+        let columns: Vec<AnyElement> = self
+            .board
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| self.render_column(index, column, cx))
+            .collect();
         let panel = self
             .selected_issue()
             .map(|issue| self.render_panel(issue, cx));
@@ -510,30 +481,6 @@ impl Render for BoardView {
             .child(toolbar)
             .when_some(self.error.clone(), |this, error| {
                 this.child(error_banner(error, cx))
-            })
-            .when(self.missing_labels, |this| {
-                this.child(
-                    h_flex()
-                        .flex_none()
-                        .px_4()
-                        .py_2()
-                        .gap_3()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
-                        .text_sm()
-                        .child(div().flex_1().child("This project has no workflow labels"))
-                        .child(
-                            Button::new("create-labels")
-                                .label("Create labels")
-                                .small()
-                                .primary()
-                                .glow(cx)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.confirm_create_labels(window, cx)
-                                })),
-                        ),
-                )
             })
             .child(
                 h_flex()
@@ -550,5 +497,36 @@ impl Render for BoardView {
                     )
                     .children(panel),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn label(name: &str) -> Label {
+        Label {
+            name: name.to_string(),
+            color: None,
+        }
+    }
+
+    #[test]
+    fn only_the_label_named_exactly_like_the_issue_column_is_hidden() {
+        let issue = Issue {
+            id: 1,
+            title: "Add cart".to_string(),
+            body: String::new(),
+            column: "Doing".to_string(),
+            assignees: Vec::new(),
+            labels: vec![label("bug"), label("Doing"), label("doing"), label("web")],
+            url: String::new(),
+        };
+
+        let names: Vec<&str> = shown_labels(&issue)
+            .map(|label| label.name.as_str())
+            .collect();
+
+        assert_eq!(names, ["bug", "doing", "web"]);
     }
 }

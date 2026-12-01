@@ -12,7 +12,7 @@ use crate::agents::thread::{ThreadId, ThreadOptions, ThreadStatus};
 use crate::env::task_env;
 use crate::inbox::{self, InboxItem};
 use crate::model::{Task, TaskId, TaskKind, WorkspaceId};
-use crate::provider::{self, Column};
+use crate::provider::{self, BoardMove};
 use crate::stages::checks::{
     CheckPlan, CheckResult, docker_running, plan_checks, repo_config_or_default, run_checks,
     start_docker,
@@ -897,7 +897,7 @@ impl AppView {
             return;
         };
         let moving = cx.background_spawn(async move {
-            provider::for_repo(&repo_path)?.move_issue(id, Column::ReadyToReview)
+            provider::for_repo(&repo_path)?.move_issue(id, BoardMove::ReadyToReview)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = moving.await;

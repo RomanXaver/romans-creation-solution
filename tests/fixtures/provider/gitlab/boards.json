@@ -1,0 +1,108 @@
+[
+  {
+    "id": 7,
+    "name": "Development",
+    "hide_backlog_list": false,
+    "hide_closed_list": false,
+    "project": {
+      "id": 5,
+      "name": "shop",
+      "name_with_namespace": "Acme / shop",
+      "path": "shop",
+      "path_with_namespace": "acme/shop",
+      "http_url_to_repo": "https://gitlab.example.com/acme/shop.git",
+      "web_url": "https://gitlab.example.com/acme/shop"
+    },
+    "milestone": null,
+    "assignee": null,
+    "labels": [],
+    "weight": null,
+    "lists": [
+      {
+        "id": 31,
+        "label": {
+          "id": 210,
+          "name": "review",
+          "color": "#D9534F",
+          "description": null,
+          "description_html": "",
+          "text_color": "#FFFFFF"
+        },
+        "position": 1,
+        "max_issue_count": 0,
+        "max_issue_weight": 0,
+        "limit_metric": null,
+        "list_type": "label"
+      },
+      {
+        "id": 32,
+        "label": null,
+        "assignee": {
+          "id": 3,
+          "username": "alice",
+          "name": "Alice",
+          "state": "active",
+          "web_url": "https://gitlab.example.com/alice"
+        },
+        "position": 2,
+        "max_issue_count": 0,
+        "max_issue_weight": 0,
+        "limit_metric": null,
+        "list_type": "assignee"
+      },
+      {
+        "id": 30,
+        "label": {
+          "id": 209,
+          "name": "in progress",
+          "color": "#428BCA",
+          "description": null,
+          "description_html": "",
+          "text_color": "#FFFFFF"
+        },
+        "position": 0,
+        "max_issue_count": 0,
+        "max_issue_weight": 0,
+        "limit_metric": null,
+        "list_type": "label"
+      }
+    ]
+  },
+  {
+    "id": 8,
+    "name": "Design",
+    "hide_backlog_list": true,
+    "hide_closed_list": true,
+    "project": {
+      "id": 5,
+      "name": "shop",
+      "name_with_namespace": "Acme / shop",
+      "path": "shop",
+      "path_with_namespace": "acme/shop",
+      "http_url_to_repo": "https://gitlab.example.com/acme/shop.git",
+      "web_url": "https://gitlab.example.com/acme/shop"
+    },
+    "milestone": null,
+    "assignee": null,
+    "labels": [],
+    "weight": null,
+    "lists": [
+      {
+        "id": 40,
+        "label": {
+          "id": 220,
+          "name": "UI/UX",
+          "color": "#ffecdb",
+          "description": null,
+          "description_html": "",
+          "text_color": "#333333"
+        },
+        "position": 0,
+        "max_issue_count": 0,
+        "max_issue_weight": 0,
+        "limit_metric": null,
+        "list_type": "label"
+      }
+    ]
+  }
+]
