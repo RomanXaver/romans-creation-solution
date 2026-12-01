@@ -3,7 +3,7 @@ use gpui_kit::{AppContext as _, Context, Window};
 
 use super::AppView;
 use crate::model::{Selection, Task, TaskId, TaskKind, View, WorkspaceId};
-use crate::provider::{self, Column, Issue, MergeRequest, MrList, ReviewThread};
+use crate::provider::{self, Column, Issue, MergeRequest, ReviewThread};
 use crate::ui::dialogs::{self, TextPrompt};
 use crate::ui::{notify_error, state};
 use crate::{paths, worktree};
@@ -169,10 +169,7 @@ impl AppView {
             let (id, repo_path) = (workspace.id, workspace.repo_path.clone());
             let lookup = cx.background_spawn(async move {
                 let provider = provider::for_repo(&repo_path)?;
-                anyhow::Ok((
-                    provider.recently_merged()?,
-                    provider.merge_requests(MrList::Mine)?,
-                ))
+                anyhow::Ok((provider.recently_merged()?, provider.merge_requests()?))
             });
             cx.spawn_in(window, async move |this, cx| match lookup.await {
                 Ok((merged, open)) => {

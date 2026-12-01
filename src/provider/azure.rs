@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::git::Repo;
 use crate::provider::{
     BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
-    MrList, MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
+    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
     ReviewVerdict, cli, origin, owned, parse_remote, verdict_outcome,
 };
 use crate::worktree::check_branch_name;
@@ -642,6 +642,10 @@ pub fn vote_args(repo: &AzureRepo, number: u64, verdict: ReviewVerdict) -> Vec<S
     )
 }
 
+fn open_filters() -> [&'static str; 2] {
+    ["--status", "active"]
+}
+
 impl Azure {
     pub fn new(repo: PathBuf) -> Self {
         Self { repo }
@@ -767,14 +771,9 @@ impl Provider for Azure {
         Ok(())
     }
 
-    fn merge_requests(&self, list: MrList) -> Result<Vec<MergeRequest>> {
+    fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
         let repo = self.remote()?;
-        let me = self.me()?;
-        let role = match list {
-            MrList::ReviewRequested => "--reviewer",
-            MrList::Mine => "--creator",
-        };
-        self.pull_requests(&repo, &["--status", "active", role, &me])?
+        self.pull_requests(&repo, &open_filters())?
             .into_iter()
             .map(|mr| self.with_review_state(&repo, mr))
             .collect()
@@ -968,6 +967,11 @@ mod tests {
                 created_at: "2026-11-20T09:00:00.000Z".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn the_open_filters_list_every_active_pull_request() {
+        assert_eq!(open_filters(), ["--status", "active"]);
     }
 
     #[test]

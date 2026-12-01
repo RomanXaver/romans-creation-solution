@@ -1,0 +1,50 @@
+{
+  "data": {
+    "project": {
+      "list": {
+        "nodes": [
+          {
+            "iid": "21",
+            "title": "Keep the edited report",
+            "description": "Description of MR 21.",
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/21",
+            "state": "opened",
+            "draft": false,
+            "sourceBranch": "fix/21-keep-edited-report",
+            "targetBranch": "main",
+            "author": {
+              "username": "carol"
+            },
+            "headPipeline": {
+              "status": "SUCCESS"
+            },
+            "approvedBy": {
+              "nodes": []
+            },
+            "resolvableDiscussionsCount": 3,
+            "resolvedDiscussionsCount": 1
+          },
+          {
+            "iid": "22",
+            "title": "Draft: alert on prod",
+            "description": null,
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/22",
+            "state": "opened",
+            "draft": true,
+            "sourceBranch": "feat/22-alerting",
+            "targetBranch": "main",
+            "author": {
+              "username": "dave"
+            },
+            "headPipeline": null,
+            "approvedBy": {
+              "nodes": []
+            },
+            "resolvableDiscussionsCount": 0,
+            "resolvedDiscussionsCount": 0
+          }
+        ]
+      }
+    }
+  }
+}

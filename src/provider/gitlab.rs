@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::provider::{
     BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
-    MrList, MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
+    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
     ReviewVerdict, cli, column_from_gitlab_labels, days_ago, gitlab_workflow_label,
     normalize_color, origin, owned, parse_remote, verdict_outcome,
 };
@@ -16,11 +16,8 @@ const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description
   sourceBranch targetBranch author { username } headPipeline { status }
   approvedBy { nodes { username } } resolvableDiscussionsCount resolvedDiscussionsCount }"#;
 
-const REVIEW_REQUESTED_QUERY: &str = r#"query($path: String!) { currentUser {
-  list: reviewRequestedMergeRequests(projectPath: $path, state: opened, first: 100) { nodes { ...mr } } } }"#;
-
-const MINE_QUERY: &str = r#"query($path: String!) { currentUser {
-  list: authoredMergeRequests(projectPath: $path, state: opened, first: 100) { nodes { ...mr } } } }"#;
+const OPEN_QUERY: &str = r#"query($path: ID!) { project(fullPath: $path) {
+  list: mergeRequests(state: opened, first: 100) { nodes { ...mr } } } }"#;
 
 const MERGED_QUERY: &str = r#"query($path: String!) { currentUser {
   list: authoredMergeRequests(projectPath: $path, state: merged, sort: MERGED_AT_DESC, first: 50) { nodes { ...mr } } } }"#;
@@ -695,12 +692,8 @@ impl Provider for GitLab {
         Ok(())
     }
 
-    fn merge_requests(&self, list: MrList) -> Result<Vec<MergeRequest>> {
-        let query = match list {
-            MrList::ReviewRequested => REVIEW_REQUESTED_QUERY,
-            MrList::Mine => MINE_QUERY,
-        };
-        self.graphql(query, &[])
+    fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
+        self.graphql(OPEN_QUERY, &[])
     }
 
     fn recently_merged(&self) -> Result<Vec<MergeRequest>> {
@@ -897,6 +890,37 @@ mod tests {
         assert_eq!(mrs.len(), 2);
         assert!(mrs.iter().all(|mr| mr.state == MrState::Merged));
         assert!(mrs.iter().all(|mr| mr.pipeline == Pipeline::None));
+    }
+
+    #[test]
+    fn the_open_query_targets_the_project_not_the_current_user() {
+        assert!(OPEN_QUERY.contains("project(fullPath: $path)"));
+        assert!(!OPEN_QUERY.contains("currentUser"));
+    }
+
+    #[test]
+    fn the_open_query_answer_lists_every_open_merge_request_with_drafts_and_threads() {
+        let mrs = parse_merge_requests(&fixture("open_mrs.json")).unwrap();
+
+        let summary: Vec<_> = mrs
+            .iter()
+            .map(|mr| {
+                (
+                    mr.number,
+                    mr.author.as_str(),
+                    mr.state,
+                    mr.draft,
+                    mr.unresolved_threads,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (21, "carol", MrState::Open, false, 2),
+                (22, "dave", MrState::Open, true, 0),
+            ]
+        );
     }
 
     #[test]
