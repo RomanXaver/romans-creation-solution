@@ -1,0 +1,41 @@
+[
+  {
+    "createdBy": { "displayName": "Alice Example", "uniqueName": "alice@example.com" },
+    "creationDate": "2026-11-25T08:00:00.000Z",
+    "description": "Adds the cart.",
+    "isDraft": false,
+    "lastMergeSourceCommit": { "commitId": "1111111111111111111111111111111111111111" },
+    "lastMergeTargetCommit": { "commitId": "2222222222222222222222222222222222222222" },
+    "pullRequestId": 42,
+    "repository": {
+      "name": "shop",
+      "webUrl": "https://dev.azure.com/acme/Shop/_git/shop"
+    },
+    "reviewers": [
+      { "displayName": "Bob Example", "uniqueName": "bob@example.com", "vote": 10 },
+      { "displayName": "Carol Example", "uniqueName": "carol@example.com", "vote": 5 },
+      { "displayName": "Dave Example", "uniqueName": "dave@example.com", "vote": -5 }
+    ],
+    "sourceRefName": "refs/heads/feat/12-add-cart",
+    "status": "active",
+    "targetRefName": "refs/heads/main",
+    "title": "Add cart"
+  },
+  {
+    "createdBy": { "displayName": "Alice Example", "uniqueName": "alice@example.com" },
+    "creationDate": "2026-11-20T08:00:00.000Z",
+    "isDraft": true,
+    "lastMergeSourceCommit": { "commitId": "3333333333333333333333333333333333333333" },
+    "lastMergeTargetCommit": { "commitId": "2222222222222222222222222222222222222222" },
+    "pullRequestId": 41,
+    "repository": {
+      "name": "shop",
+      "webUrl": "https://dev.azure.com/acme/Shop/_git/shop"
+    },
+    "reviewers": [],
+    "sourceRefName": "refs/heads/feat/13-invoice",
+    "status": "completed",
+    "targetRefName": "refs/heads/main",
+    "title": "Pay with invoice"
+  }
+]

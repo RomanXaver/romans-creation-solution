@@ -1,0 +1,61 @@
+{
+  "data": {
+    "repository": {
+      "projectsV2": {
+        "nodes": [
+          {
+            "id": "PVT_project1"
+          }
+        ]
+      },
+      "issue": {
+        "number": 187,
+        "title": "Add cart page",
+        "body": "Show the items in the cart.",
+        "url": "https://github.com/acme/shop/issues/187",
+        "state": "OPEN",
+        "closedAt": null,
+        "assignees": {
+          "nodes": [
+            {
+              "login": "alice"
+            }
+          ]
+        },
+        "labels": {
+          "nodes": []
+        },
+        "projectItems": {
+          "nodes": [
+            {
+              "project": {
+                "id": "PVT_project1"
+              },
+              "fieldValueByName": {
+                "name": "Todo"
+              }
+            }
+          ]
+        },
+        "comments": {
+          "nodes": [
+            {
+              "author": {
+                "login": "bob"
+              },
+              "body": "Should the cart keep items after logout?",
+              "createdAt": "2026-11-20T09:00:00Z"
+            }
+          ]
+        },
+        "closedByPullRequestsReferences": {
+          "nodes": [
+            {
+              "number": 190
+            }
+          ]
+        }
+      }
+    }
+  }
+}

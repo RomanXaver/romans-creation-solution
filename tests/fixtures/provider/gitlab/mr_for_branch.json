@@ -1,0 +1,31 @@
+{
+  "data": {
+    "project": {
+      "list": {
+        "nodes": [
+          {
+            "iid": "18",
+            "title": "Add checkout page",
+            "description": "Description of MR 18.",
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/18",
+            "state": "merged",
+            "draft": false,
+            "sourceBranch": "feat/18-checkout-page",
+            "targetBranch": "main",
+            "author": {
+              "username": "user9"
+            },
+            "headPipeline": {
+              "status": "SUCCESS"
+            },
+            "approvedBy": {
+              "nodes": []
+            },
+            "resolvableDiscussionsCount": 0,
+            "resolvedDiscussionsCount": 0
+          }
+        ]
+      }
+    }
+  }
+}

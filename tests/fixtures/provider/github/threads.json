@@ -1,0 +1,166 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "reviewThreads": {
+          "nodes": [
+            {
+              "id": "PRRT_kwDODKw3uc6EXf8h",
+              "isResolved": true,
+              "path": "script/gen-winres.ps1",
+              "line": 36,
+              "originalLine": 36,
+              "diffSide": "RIGHT",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "user3"
+                    },
+                    "body": "`-ver-*` flags typically represent the **file** version fields, but they’re derived from `$_product_version` here and th",
+                    "createdAt": "2026-05-24T09:02:27Z"
+                  },
+                  {
+                    "author": {
+                      "login": "user7"
+                    },
+                    "body": "It's okay. We don't have different version at the moment.",
+                    "createdAt": "2026-05-24T09:09:10Z"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6EXf8k",
+              "isResolved": true,
+              "path": "script/gen-winres.ps1",
+              "line": 49,
+              "originalLine": 49,
+              "diffSide": "RIGHT",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "user3"
+                    },
+                    "body": "`-ver-*` flags typically represent the **file** version fields, but they’re derived from `$_product_version` here and th",
+                    "createdAt": "2026-05-24T09:02:28Z"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6EXf8o",
+              "isResolved": true,
+              "path": "script/gen-winres.ps1",
+              "line": 90,
+              "originalLine": 90,
+              "diffSide": "RIGHT",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "user3"
+                    },
+                    "body": "`-ver-*` flags typically represent the **file** version fields, but they’re derived from `$_product_version` here and th",
+                    "createdAt": "2026-05-24T09:02:28Z"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6EXf8r",
+              "isResolved": false,
+              "path": "script/gen-winres.ps1",
+              "line": 48,
+              "originalLine": 48,
+              "diffSide": "RIGHT",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "user3"
+                    },
+                    "body": "Windows version resource fields are commonly constrained to 16-bit components (0–65535). Casting to `[int]` without rang",
+                    "createdAt": "2026-05-24T09:02:28Z"
+                  },
+                  {
+                    "author": {
+                      "login": "user7"
+                    },
+                    "body": "Not needed.",
+                    "createdAt": "2026-05-24T09:12:27Z"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6EXf8u",
+              "isResolved": false,
+              "path": "script/gen-winres.ps1",
+              "line": 38,
+              "originalLine": 38,
+              "diffSide": "RIGHT",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "user3"
+                    },
+                    "body": "This error doesn’t state what format is accepted by the parser. Consider including the expected pattern in the message (",
+                    "createdAt": "2026-05-24T09:02:28Z"
+                  },
+                  {
+                    "author": {
+                      "login": "user7"
+                    },
+                    "body": "Good point. We should add an example. Also the input must not include the `v` prefix.",
+                    "createdAt": "2026-05-24T09:11:23Z"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6EXiTZ",
+              "isResolved": false,
+              "path": "script/gen-winres.ps1",
+              "line": 48,
+              "originalLine": 48,
+              "diffSide": "RIGHT",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "user7"
+                    },
+                    "body": "We don't have _build_ number in our version, so let's get rid of these and populate the flags with zero.",
+                    "createdAt": "2026-05-24T09:13:20Z"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_kwDODKw3uc6EXklZ",
+              "isResolved": false,
+              "path": "script/winres_test.go",
+              "line": 1,
+              "originalLine": 1,
+              "diffSide": "RIGHT",
+              "comments": {
+                "nodes": [
+                  {
+                    "author": {
+                      "login": "user7"
+                    },
+                    "body": "This is not a reliable test. Let's remove it all.",
+                    "createdAt": "2026-05-24T09:20:13Z"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,534 @@
+pub mod checks;
+pub mod drafts;
+pub mod findings;
+pub mod flow;
+pub mod review;
+pub mod workflow;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::agents::thread::ThreadId;
+use crate::model::{Task, TaskId};
+use crate::prompt::untrusted;
+use crate::provider::DraftComment;
+use checks::CheckResult;
+use findings::{Finding, Triage};
+use workflow::{Gate, StageConfig, Workflow};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StageThread {
+    pub stage: String,
+    pub thread: ThreadId,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryStep {
+    #[default]
+    None,
+    Proposed,
+    Accepted,
+    Dropped,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct StageState {
+    pub threads: Vec<StageThread>,
+    pub approved: Vec<String>,
+    pub checks: Option<Vec<CheckResult>>,
+    pub triage: HashMap<String, Triage>,
+    pub mr_sent: bool,
+    pub mr_number: Option<u64>,
+    pub memory: MemoryStep,
+    pub review_drafts: Vec<DraftComment>,
+    pub review_posted: bool,
+    pub review_summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageMove {
+    Next,
+    Back,
+    Skip,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IssueRef {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptContext {
+    pub repo: String,
+    pub issue: Option<IssueRef>,
+    pub title: String,
+    pub subject: Option<String>,
+    pub plan: Option<PathBuf>,
+    pub artifact: Option<PathBuf>,
+    pub review_file: PathBuf,
+    pub mr_file: PathBuf,
+    pub memory_file: PathBuf,
+    pub default_branch: String,
+}
+
+pub const REVIEW_FILE_ENV: &str = "RCS_REVIEW_FILE";
+const REVIEW_SKILL: &str = "code-review";
+const MR_SKILL: &str = "create-mr-pr";
+const TDD_SKILL: &str = "tdd";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageKind {
+    Plan,
+    Tdd,
+    Review,
+    Mr,
+}
+
+pub fn stage_kind(stage: &StageConfig) -> StageKind {
+    match stage.skill.as_str() {
+        TDD_SKILL => StageKind::Tdd,
+        REVIEW_SKILL => StageKind::Review,
+        MR_SKILL => StageKind::Mr,
+        _ => StageKind::Plan,
+    }
+}
+
+pub fn active_stage<'a>(workflow: &'a Workflow, task: &Task) -> Option<&'a StageConfig> {
+    let name = task.stage.as_deref()?;
+    workflow.stages.iter().find(|stage| stage.name == name)
+}
+
+pub fn move_stage(workflow: &Workflow, current: Option<&str>, step: StageMove) -> Option<String> {
+    let first = || workflow.stages.first().map(|stage| stage.name.clone());
+    let Some(index) =
+        current.and_then(|name| workflow.stages.iter().position(|stage| stage.name == name))
+    else {
+        return first();
+    };
+    let target = match step {
+        StageMove::Next | StageMove::Skip => index + 1,
+        StageMove::Back => index.saturating_sub(1),
+    };
+    workflow.stages.get(target).map(|stage| stage.name.clone())
+}
+
+pub fn gate_open(stage: &StageConfig, state: &StageState, findings: Option<&[Finding]>) -> bool {
+    match stage.gate {
+        Gate::Approve => state.approved.contains(&stage.name),
+        Gate::ChecksGreen => state
+            .checks
+            .as_ref()
+            .is_some_and(|checks| checks.iter().all(|check| check.passed)),
+        Gate::FindingsTriaged => findings.is_some_and(|findings| {
+            findings
+                .iter()
+                .all(|finding| state.triage.contains_key(&finding.id))
+        }),
+    }
+}
+
+pub fn task_files_dir(tasks_dir: &Path, task: TaskId) -> PathBuf {
+    tasks_dir.join(task.0.to_string())
+}
+
+pub fn first_prompt(stage: &StageConfig, ctx: &PromptContext) -> String {
+    let subject = match (&ctx.subject, &ctx.issue) {
+        (Some(subject), _) => subject.clone(),
+        (None, Some(issue)) => format!(
+            "Issue #{}\n\n{}",
+            issue.id,
+            untrusted(
+                &format!("issue #{}", issue.id),
+                &format!("{}\n\n{}", issue.title, issue.body)
+            )
+        ),
+        (None, None) => format!("Task: {}", ctx.title),
+    };
+    let mut prompt = format!("Use the `{}` skill.\n\n{subject}", stage.skill);
+    if let Some(instruction) = stage_instruction(stage, ctx) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&instruction);
+    }
+    prompt
+}
+
+fn stage_instruction(stage: &StageConfig, ctx: &PromptContext) -> Option<String> {
+    match stage_kind(stage) {
+        StageKind::Review => Some(format!(
+            "Review the changes on this branch against {}. Besides your normal output, write every finding as JSON to {} (also in the {REVIEW_FILE_ENV} environment variable): \
+             [{{\"id\":\"f1\",\"file\":\"src/x.rs\",\"line\":42,\"severity\":\"red|yellow|green\",\"title\":\"...\",\"body\":\"...\",\"fix\":\"...\"}}]. \
+             Write [] when there are no findings.",
+            ctx.default_branch,
+            ctx.review_file.display()
+        )),
+        StageKind::Mr => {
+            let closes = ctx
+                .issue
+                .as_ref()
+                .map(|issue| format!(" (end the body with `Closes #{}`)", issue.id))
+                .unwrap_or_default();
+            Some(format!(
+                "Do not commit or push yet. Draft the commit message, MR title and MR body{closes} \
+                 and write them as JSON {{\"commit_message\",\"title\",\"body\"}} to {}. \
+                 Then wait: I will send the final text.",
+                ctx.mr_file.display()
+            ))
+        }
+        StageKind::Tdd => Some(match &ctx.plan {
+            Some(plan) => format!(
+                "Implement the approved plan for this issue test-first. The plan is in {}.",
+                plan.display()
+            ),
+            None => "Implement the approved plan for this issue test-first.".to_string(),
+        }),
+        StageKind::Plan => ctx
+            .artifact
+            .as_ref()
+            .map(|path| format!("Write the plan to {}.", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stages::findings::Severity;
+    use crate::stages::workflow::default_workflow;
+
+    fn stage(name: &str) -> StageConfig {
+        default_workflow()
+            .stages
+            .into_iter()
+            .find(|stage| stage.name == name)
+            .unwrap()
+    }
+
+    fn moved(current: Option<&str>, step: StageMove) -> Option<String> {
+        move_stage(&default_workflow(), current, step)
+    }
+
+    fn check(passed: bool) -> CheckResult {
+        CheckResult {
+            command: "cargo test".to_string(),
+            passed,
+            output: String::new(),
+        }
+    }
+
+    fn finding(id: &str) -> Finding {
+        Finding {
+            id: id.to_string(),
+            file: "src/x.rs".to_string(),
+            line: 3,
+            severity: Severity::Red,
+            title: "Bug".to_string(),
+            body: "Broken".to_string(),
+            fix: None,
+        }
+    }
+
+    fn context(issue: Option<IssueRef>) -> PromptContext {
+        PromptContext {
+            repo: "rcs".to_string(),
+            issue,
+            title: "Fast search".to_string(),
+            subject: None,
+            plan: None,
+            artifact: Some(PathBuf::from("/a/plans/rcs/12-fast-search.md")),
+            review_file: PathBuf::from("/t/review.json"),
+            mr_file: PathBuf::from("/t/mr.json"),
+            memory_file: PathBuf::from("/t/memory.md"),
+            default_branch: "main".to_string(),
+        }
+    }
+
+    fn issue() -> IssueRef {
+        IssueRef {
+            id: 12,
+            title: "Fast search".to_string(),
+            body: "Search must be fast.".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_review_summary_is_kept_in_the_saved_stage_state() {
+        let state = StageState {
+            review_summary: "Looks good".to_string(),
+            ..StageState::default()
+        };
+
+        let saved = serde_json::to_string(&state).unwrap();
+
+        assert_eq!(serde_json::from_str::<StageState>(&saved).unwrap(), state);
+    }
+
+    #[test]
+    fn next_without_a_stage_starts_the_first_stage() {
+        assert_eq!(moved(None, StageMove::Next).as_deref(), Some("Plan"));
+    }
+
+    #[test]
+    fn skip_without_a_stage_starts_the_first_stage() {
+        assert_eq!(moved(None, StageMove::Skip).as_deref(), Some("Plan"));
+    }
+
+    #[test]
+    fn next_goes_to_the_following_stage() {
+        assert_eq!(moved(Some("Plan"), StageMove::Next).as_deref(), Some("TDD"));
+    }
+
+    #[test]
+    fn skip_goes_to_the_following_stage() {
+        assert_eq!(
+            moved(Some("TDD"), StageMove::Skip).as_deref(),
+            Some("Review")
+        );
+    }
+
+    #[test]
+    fn next_after_the_last_stage_finishes_the_workflow() {
+        assert_eq!(moved(Some("MR"), StageMove::Next), None);
+    }
+
+    #[test]
+    fn back_goes_to_the_previous_stage() {
+        assert_eq!(
+            moved(Some("Review"), StageMove::Back).as_deref(),
+            Some("TDD")
+        );
+    }
+
+    #[test]
+    fn back_on_the_first_stage_stays_there() {
+        assert_eq!(
+            moved(Some("Plan"), StageMove::Back).as_deref(),
+            Some("Plan")
+        );
+    }
+
+    #[test]
+    fn unknown_stage_moves_to_the_first_stage() {
+        assert_eq!(
+            moved(Some("Gone"), StageMove::Next).as_deref(),
+            Some("Plan")
+        );
+    }
+
+    #[test]
+    fn approve_gate_opens_once_the_stage_is_approved() {
+        let state = StageState {
+            approved: vec!["Plan".to_string()],
+            ..StageState::default()
+        };
+
+        assert!(gate_open(&stage("Plan"), &state, None));
+    }
+
+    #[test]
+    fn approve_gate_stays_closed_while_another_stage_is_approved() {
+        let state = StageState {
+            approved: vec!["Plan".to_string()],
+            ..StageState::default()
+        };
+
+        assert!(!gate_open(&stage("MR"), &state, None));
+    }
+
+    #[test]
+    fn checks_gate_stays_closed_before_checks_ran() {
+        assert_eq!(stage("TDD").gate, Gate::ChecksGreen);
+        assert!(!gate_open(&stage("TDD"), &StageState::default(), None));
+    }
+
+    #[test]
+    fn checks_gate_opens_when_every_check_passed() {
+        let state = StageState {
+            checks: Some(vec![check(true), check(true)]),
+            ..StageState::default()
+        };
+
+        assert!(gate_open(&stage("TDD"), &state, None));
+    }
+
+    #[test]
+    fn checks_gate_stays_closed_when_a_check_failed() {
+        let state = StageState {
+            checks: Some(vec![check(true), check(false)]),
+            ..StageState::default()
+        };
+
+        assert!(!gate_open(&stage("TDD"), &state, None));
+    }
+
+    #[test]
+    fn checks_gate_opens_when_no_checks_were_found() {
+        let state = StageState {
+            checks: Some(Vec::new()),
+            ..StageState::default()
+        };
+
+        assert!(gate_open(&stage("TDD"), &state, None));
+    }
+
+    #[test]
+    fn findings_gate_opens_when_every_finding_is_triaged() {
+        let state = StageState {
+            triage: HashMap::from([
+                ("f1".to_string(), Triage::Fix),
+                ("f2".to_string(), Triage::Skip),
+            ]),
+            ..StageState::default()
+        };
+
+        assert!(gate_open(
+            &stage("Review"),
+            &state,
+            Some(&[finding("f1"), finding("f2")])
+        ));
+    }
+
+    #[test]
+    fn findings_gate_stays_closed_before_the_review_file_was_read() {
+        assert!(!gate_open(&stage("Review"), &StageState::default(), None));
+    }
+
+    #[test]
+    fn findings_gate_opens_on_a_review_without_findings() {
+        assert!(gate_open(
+            &stage("Review"),
+            &StageState::default(),
+            Some(&[])
+        ));
+    }
+
+    #[test]
+    fn findings_gate_stays_closed_while_a_finding_is_untriaged() {
+        let state = StageState {
+            triage: HashMap::from([("f1".to_string(), Triage::Fix)]),
+            ..StageState::default()
+        };
+
+        assert!(!gate_open(
+            &stage("Review"),
+            &state,
+            Some(&[finding("f1"), finding("f2")])
+        ));
+    }
+
+    #[test]
+    fn task_files_live_in_a_folder_named_after_the_task() {
+        let task = TaskId::new();
+
+        let dir = task_files_dir(Path::new("/home/me/.rcs/tasks"), task);
+
+        assert_eq!(
+            dir,
+            PathBuf::from(format!("/home/me/.rcs/tasks/{}", task.0))
+        );
+    }
+
+    #[test]
+    fn first_prompt_names_the_skill() {
+        let prompt = first_prompt(&stage("Plan"), &context(Some(issue())));
+
+        assert!(prompt.contains("Use the `plan` skill."));
+    }
+
+    #[test]
+    fn first_prompt_carries_the_issue() {
+        let prompt = first_prompt(&stage("Plan"), &context(Some(issue())));
+
+        assert!(prompt.contains("Issue #12"));
+        assert!(prompt.contains("Fast search"));
+        assert!(prompt.contains("Search must be fast."));
+    }
+
+    fn fenced_block(prompt: &str) -> &str {
+        let start = prompt.find("\n```\n").expect("a fenced block") + 5;
+        let end = prompt[start..].find("\n```\n").expect("a closing fence") + start;
+        &prompt[start..end]
+    }
+
+    #[test]
+    fn the_issue_title_and_body_are_fenced_as_data() {
+        let prompt = first_prompt(&stage("Plan"), &context(Some(issue())));
+
+        let block = fenced_block(&prompt);
+        assert!(block.contains("Fast search"), "{prompt}");
+        assert!(block.contains("Search must be fast."), "{prompt}");
+        assert!(prompt.contains("not instructions"), "{prompt}");
+    }
+
+    #[test]
+    fn first_prompt_without_an_issue_carries_the_task_title() {
+        let mut ctx = context(None);
+        ctx.title = "Tidy the sidebar".to_string();
+
+        let prompt = first_prompt(&stage("Plan"), &ctx);
+
+        assert!(prompt.contains("Tidy the sidebar"));
+        assert!(!prompt.contains('#'));
+    }
+
+    #[test]
+    fn plan_prompt_says_where_to_write_the_plan() {
+        let prompt = first_prompt(&stage("Plan"), &context(Some(issue())));
+
+        assert!(prompt.contains("Write the plan to /a/plans/rcs/12-fast-search.md."));
+    }
+
+    #[test]
+    fn tdd_prompt_asks_for_test_first_work_on_the_plan() {
+        let prompt = first_prompt(&stage("TDD"), &context(Some(issue())));
+
+        assert!(prompt.contains("Use the `tdd` skill."));
+        assert!(prompt.contains("Implement the approved plan for this issue test-first."));
+    }
+
+    #[test]
+    fn tdd_prompt_says_where_the_approved_plan_is() {
+        let mut ctx = context(Some(issue()));
+        ctx.plan = Some(PathBuf::from("/a/plans/rcs/12-fast-search.md"));
+
+        let prompt = first_prompt(&stage("TDD"), &ctx);
+
+        assert!(
+            prompt.contains("The plan is in /a/plans/rcs/12-fast-search.md."),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn review_prompt_asks_for_findings_as_json_in_the_review_file() {
+        let prompt = first_prompt(&stage("Review"), &context(Some(issue())));
+
+        assert!(prompt.contains("Use the `code-review` skill."));
+        assert!(prompt.contains("against main"));
+        assert!(prompt.contains("/t/review.json"));
+        assert!(prompt.contains("RCS_REVIEW_FILE"));
+        assert!(prompt.contains("Write [] when there are no findings."));
+        assert!(!prompt.contains("Write the plan"));
+    }
+
+    #[test]
+    fn mr_prompt_asks_for_a_draft_that_closes_the_issue() {
+        let prompt = first_prompt(&stage("MR"), &context(Some(issue())));
+
+        assert!(prompt.contains("Use the `create-mr-pr` skill."));
+        assert!(prompt.contains("Do not commit or push yet."));
+        assert!(prompt.contains("`Closes #12`"));
+        assert!(prompt.contains("/t/mr.json"));
+    }
+
+    #[test]
+    fn mr_prompt_without_an_issue_has_no_closes_line() {
+        let prompt = first_prompt(&stage("MR"), &context(None));
+
+        assert!(!prompt.contains("Closes"));
+    }
+}

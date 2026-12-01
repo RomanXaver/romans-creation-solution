@@ -1,0 +1,19 @@
+{
+  "iid": 41,
+  "title": "Add cart page",
+  "description": "Description of issue 41.",
+  "state": "closed",
+  "closed_at": "2026-07-10T13:27:58.000+02:00",
+  "labels": [
+    "In Review",
+    "Performance",
+    "UI/UX",
+    "workflow::ready to review"
+  ],
+  "assignees": [
+    {
+      "username": "user9"
+    }
+  ],
+  "web_url": "https://gitlab.example.com/acme/shop/-/issues/41"
+}

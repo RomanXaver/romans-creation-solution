@@ -1,0 +1,217 @@
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex};
+use gpui_kit::{AnyElement, App, Hsla, IntoElement, ParentElement as _, Styled as _, Window, div};
+
+use crate::agents::thread::{ContextUsage, ThreadRecord};
+use crate::model::{Task, Workspace};
+use crate::usage::{
+    BAR_CELLS, Level, LimitStatus, RateLimit, age_text, context_percent, filled_cells, level,
+    local_clock_text, model_label, percent_text, tokens_text,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Available(usize),
+    Running,
+    Installed,
+}
+
+pub fn update_text(status: UpdateStatus) -> Option<String> {
+    match status {
+        UpdateStatus::Idle => None,
+        UpdateStatus::Available(1) => Some("Update available (1 commit)".to_string()),
+        UpdateStatus::Available(commits) => Some(format!("Update available ({commits} commits)")),
+        UpdateStatus::Running => Some("Updating rcs\u{2026}".to_string()),
+        UpdateStatus::Installed => {
+            Some("Update installed \u{2014} restart rcs when agents are done".to_string())
+        }
+    }
+}
+
+pub fn render_status_bar(
+    task: Option<(&Workspace, &Task)>,
+    thread: Option<&ThreadRecord>,
+    limit: Option<&RateLimit>,
+    now: u64,
+    update: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let segments = [
+        thread
+            .and_then(|thread| thread.model.as_deref())
+            .map(|model| text(model_label(model), cx.theme().foreground)),
+        thread
+            .and_then(|thread| thread.context)
+            .and_then(|context| context_segment(context, cx)),
+        limit.map(|limit| limit_segment(limit, now, cx)),
+        task.and_then(|(workspace, task)| branch_segment(workspace, task, cx)),
+    ];
+    let mut bar = StatusBar::new().flex_shrink_0();
+    for (index, segment) in segments.into_iter().flatten().enumerate() {
+        if index > 0 {
+            bar = bar.left(text("\u{2502}", cx.theme().border));
+        }
+        bar = bar.left(segment);
+    }
+    if let Some(segment) = update {
+        bar = bar.right(segment);
+    }
+    bar.into_any_element()
+}
+
+pub fn update_segment(
+    update: UpdateStatus,
+    on_update: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Option<AnyElement> {
+    let label = update_text(update)?;
+    if update == UpdateStatus::Running {
+        return Some(text(label, cx.theme().muted_foreground));
+    }
+    Some(
+        Button::new("update-rcs")
+            .ghost()
+            .xsmall()
+            .label(label)
+            .on_click(move |_, window, cx| on_update(window, cx))
+            .into_any_element(),
+    )
+}
+
+fn context_segment(context: ContextUsage, cx: &App) -> Option<AnyElement> {
+    let percent = context_percent(context.used, context.size)?;
+    let color = level_color(level(percent), cx.theme());
+    Some(
+        h_flex()
+            .gap_1()
+            .child(text("ctx", cx.theme().muted_foreground))
+            .child(meter(percent, color, cx))
+            .child(text(percent_text(percent), color))
+            .child(text(
+                format!(
+                    "{}/{}",
+                    tokens_text(context.used),
+                    tokens_text(context.size)
+                ),
+                cx.theme().foreground,
+            ))
+            .into_any_element(),
+    )
+}
+
+fn limit_segment(limit: &RateLimit, now: u64, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let rejected = limit.status == LimitStatus::Rejected;
+    let tint = |color: Hsla| if rejected { theme.danger } else { color };
+    let mut segment = h_flex()
+        .gap_1()
+        .child(text(limit.window.label(), tint(theme.muted_foreground)));
+    if let Some(percent) = limit.percent {
+        let color = tint(level_color(level(percent), theme));
+        segment = segment
+            .child(meter(percent, color, cx))
+            .child(text(percent_text(percent), color));
+    }
+    if limit.percent.is_none() || rejected {
+        segment = segment.child(text(limit.status.label(), tint(theme.foreground)));
+    }
+    if let Some(resets_at) = limit.resets_at {
+        segment = segment
+            .child(text("resets", tint(theme.muted_foreground)))
+            .child(text(local_clock_text(resets_at), tint(theme.foreground)));
+    }
+    segment
+        .child(text(
+            format!("({})", age_text(limit.reported_at, now)),
+            tint(theme.muted_foreground),
+        ))
+        .into_any_element()
+}
+
+fn branch_segment(workspace: &Workspace, task: &Task, cx: &App) -> Option<AnyElement> {
+    let worktree = (task.worktree != workspace.repo_path)
+        .then(|| task.worktree.file_name())
+        .flatten()
+        .map(|folder| format!("[wt:{}]", folder.to_string_lossy()));
+    if task.branch.is_none() && worktree.is_none() {
+        return None;
+    }
+    Some(
+        h_flex()
+            .gap_1()
+            .children(
+                task.branch
+                    .clone()
+                    .map(|branch| text(branch, cx.theme().foreground)),
+            )
+            .children(worktree.map(|worktree| text(worktree, cx.theme().muted_foreground)))
+            .into_any_element(),
+    )
+}
+
+fn meter(percent: u8, color: Hsla, cx: &App) -> AnyElement {
+    let filled = filled_cells(percent);
+    h_flex()
+        .child(text("\u{2588}".repeat(filled), color))
+        .child(text(
+            "\u{2591}".repeat(BAR_CELLS - filled),
+            cx.theme().muted_foreground,
+        ))
+        .into_any_element()
+}
+
+fn text(content: impl Into<gpui_kit::SharedString>, color: Hsla) -> AnyElement {
+    div()
+        .text_color(color)
+        .child(content.into())
+        .into_any_element()
+}
+
+fn level_color(level: Level, theme: &Theme) -> Hsla {
+    match level {
+        Level::Low => theme.success,
+        Level::Medium => theme.warning,
+        Level::High => theme.danger,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_available_update_names_the_commit_count() {
+        assert_eq!(
+            update_text(UpdateStatus::Available(3)).as_deref(),
+            Some("Update available (3 commits)")
+        );
+        assert_eq!(
+            update_text(UpdateStatus::Available(1)).as_deref(),
+            Some("Update available (1 commit)")
+        );
+    }
+
+    #[test]
+    fn a_running_update_says_so() {
+        assert_eq!(
+            update_text(UpdateStatus::Running).as_deref(),
+            Some("Updating rcs\u{2026}")
+        );
+    }
+
+    #[test]
+    fn an_installed_update_asks_for_a_restart() {
+        assert_eq!(
+            update_text(UpdateStatus::Installed).as_deref(),
+            Some("Update installed \u{2014} restart rcs when agents are done")
+        );
+    }
+
+    #[test]
+    fn no_known_update_shows_nothing() {
+        assert_eq!(update_text(UpdateStatus::Idle), None);
+    }
+}

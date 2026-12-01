@@ -1,0 +1,37 @@
+[package]
+name = "rcs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+agent-client-protocol = "=5.5.1"
+alacritty_terminal = "0.26"
+anyhow = "1"
+async-process = "2"
+dirs = "6"
+env_logger = "0.11"
+futures = "0.3"
+gpui-kit = { git = "https://github.com/longbridge/gpui-component", rev = "8bf19770d5adcb804061a920e523416caff2ce7a", features = [
+    "tree-sitter-rust",
+    "tree-sitter-python",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-javascript",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+    "tree-sitter-markdown",
+    "tree-sitter-bash",
+] }
+libc = "0.2"
+log = "0.4"
+lsp-types = "0.97"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+toml = "0.9"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,37 @@
+[
+  {
+    "iid": 45,
+    "title": "Speed up product list",
+    "description": "Description of issue 45.",
+    "state": "opened",
+    "closed_at": null,
+    "labels": [
+      "workflow::in progress",
+      "Performance"
+    ],
+    "assignees": [],
+    "web_url": "https://gitlab.example.com/acme/shop/-/issues/45"
+  },
+  {
+    "iid": 43,
+    "title": "Show order history",
+    "description": "Description of issue 43.",
+    "state": "opened",
+    "closed_at": null,
+    "labels": [],
+    "assignees": [],
+    "web_url": "https://gitlab.example.com/acme/shop/-/issues/43"
+  },
+  {
+    "iid": 40,
+    "title": "Add search box",
+    "description": "Description of issue 40.",
+    "state": "opened",
+    "closed_at": null,
+    "labels": [
+      "workflow::on hold"
+    ],
+    "assignees": [],
+    "web_url": "https://gitlab.example.com/acme/shop/-/issues/40"
+  }
+]

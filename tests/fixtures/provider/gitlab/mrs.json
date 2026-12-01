@@ -1,0 +1,98 @@
+{
+  "data": {
+    "currentUser": {
+      "list": {
+        "nodes": [
+          {
+            "iid": "20",
+            "title": "Fix cart totals",
+            "description": "Description of MR 20.",
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/20",
+            "state": "opened",
+            "draft": false,
+            "sourceBranch": "feat/20-cart-totals",
+            "targetBranch": "main",
+            "author": {
+              "username": "user9"
+            },
+            "headPipeline": {
+              "status": "RUNNING"
+            },
+            "approvedBy": {
+              "nodes": [
+                {
+                  "username": "bob"
+                }
+              ]
+            },
+            "resolvableDiscussionsCount": 3,
+            "resolvedDiscussionsCount": 1
+          },
+          {
+            "iid": "19",
+            "title": "Fix cart totals",
+            "description": "Description of MR 19.",
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/19",
+            "state": "opened",
+            "draft": true,
+            "sourceBranch": "feat/20-cart-totals",
+            "targetBranch": "main",
+            "author": {
+              "username": "user9"
+            },
+            "headPipeline": {
+              "status": "FAILED"
+            },
+            "approvedBy": {
+              "nodes": []
+            },
+            "resolvableDiscussionsCount": 0,
+            "resolvedDiscussionsCount": 0
+          },
+          {
+            "iid": "18",
+            "title": "Add checkout page",
+            "description": "Description of MR 18.",
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/18",
+            "state": "opened",
+            "draft": false,
+            "sourceBranch": "feat/18-checkout-page",
+            "targetBranch": "main",
+            "author": {
+              "username": "user9"
+            },
+            "headPipeline": {
+              "status": "SUCCESS"
+            },
+            "approvedBy": {
+              "nodes": []
+            },
+            "resolvableDiscussionsCount": 0,
+            "resolvedDiscussionsCount": 0
+          },
+          {
+            "iid": "17",
+            "title": "Add payment options",
+            "description": "Description of MR 17.",
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/17",
+            "state": "opened",
+            "draft": false,
+            "sourceBranch": "feat/17-payment-options",
+            "targetBranch": "main",
+            "author": {
+              "username": "user10"
+            },
+            "headPipeline": {
+              "status": "CANCELED"
+            },
+            "approvedBy": {
+              "nodes": []
+            },
+            "resolvableDiscussionsCount": 0,
+            "resolvedDiscussionsCount": 0
+          }
+        ]
+      }
+    }
+  }
+}

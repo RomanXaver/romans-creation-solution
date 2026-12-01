@@ -1,0 +1,9 @@
+{
+  "lastMergeSourceCommit": { "commitId": "1111111111111111111111111111111111111111" },
+  "lastMergeTargetCommit": { "commitId": "2222222222222222222222222222222222222222" },
+  "pullRequestId": 42,
+  "sourceRefName": "refs/heads/feat/12-add-cart",
+  "status": "active",
+  "targetRefName": "refs/heads/main",
+  "title": "Add cart"
+}

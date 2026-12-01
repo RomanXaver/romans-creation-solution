@@ -1,0 +1,1076 @@
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::provider::{
+    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, MergeRequest, MrList,
+    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
+    ReviewVerdict, cli, days_ago, origin, owned, parse_remote,
+};
+
+const ISSUE_FRAGMENT: &str = r#"fragment issue on Issue { number title body url state closedAt
+  assignees(first: 10) { nodes { login } }
+  labels(first: 20) { nodes { name } }
+  projectItems(first: 10) { nodes { project { id }
+    fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } }"#;
+
+const ISSUES_QUERY: &str = r#"query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    projectsV2(first: 1) { nodes { id } }
+    open: issues(first: 100, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ...issue } }
+    closed: issues(first: 50, states: CLOSED, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ...issue } } } }"#;
+
+const ISSUE_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    projectsV2(first: 1) { nodes { id } }
+    issue(number: $number) { ...issue
+      comments(first: 100) { nodes { author { login } body createdAt } }
+      closedByPullRequestsReferences(first: 10) { nodes { number } } } } }"#;
+
+const MOVE_TARGET_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    projectsV2(first: 1) { nodes { id
+      field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } } } }
+    issue(number: $number) { id projectItems(first: 20) { nodes { id project { id } } } } } }"#;
+
+const ADD_ITEM_MUTATION: &str = r#"mutation($project: ID!, $content: ID!) {
+  addProjectV2ItemById(input: {projectId: $project, contentId: $content}) { item { id } } }"#;
+
+const SET_STATUS_MUTATION: &str = r#"mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
+  updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field,
+    value: {singleSelectOptionId: $option}}) { projectV2Item { id } } }"#;
+
+const PULL_REQUESTS_QUERY: &str = r#"query($q: String!, $first: Int!) {
+  search(query: $q, type: ISSUE, first: $first) { nodes { ... on PullRequest {
+    number title body url state isDraft headRefName baseRefName author { login }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    latestReviews(first: 20) { nodes { state author { login } } }
+    reviewThreads(first: 100) { nodes { isResolved } } } } } }"#;
+
+const THREADS_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(first: 100) { nodes { id isResolved path line originalLine diffSide
+      comments(first: 100) { nodes { author { login } body createdAt } } } } } } }"#;
+
+const SCOPE_HINT: &str = "Run `gh auth refresh -s project` once so gh can read GitHub Projects.";
+const GHOST: &str = "ghost";
+const MERGED_LIMIT: u64 = 50;
+const BRANCH_SEARCH_LIMIT: u64 = 20;
+const OPEN_LIMIT: u64 = 100;
+
+pub struct GitHub {
+    pub repo: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Data<T> {
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct RepositoryData<T> {
+    repository: T,
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Number {
+    number: u64,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum IssueState {
+    Open,
+    Closed,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusValue {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectItem {
+    project: Id,
+    field_value_by_name: Option<StatusValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueNode {
+    number: u64,
+    title: String,
+    body: String,
+    url: String,
+    state: IssueState,
+    closed_at: Option<String>,
+    assignees: Nodes<Login>,
+    labels: Nodes<Name>,
+    project_items: Nodes<ProjectItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssuesRepository {
+    projects_v2: Nodes<Id>,
+    open: Nodes<IssueNode>,
+    closed: Nodes<IssueNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentNode {
+    author: Option<Login>,
+    body: String,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueDetailNode {
+    #[serde(flatten)]
+    issue: IssueNode,
+    comments: Nodes<CommentNode>,
+    closed_by_pull_requests_references: Nodes<Number>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueRepository {
+    projects_v2: Nodes<Id>,
+    issue: IssueDetailNode,
+}
+
+#[derive(Deserialize)]
+struct StatusField {
+    id: String,
+    options: Vec<StatusOption>,
+}
+
+#[derive(Deserialize)]
+struct StatusOption {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectWithField {
+    id: String,
+    field: Option<StatusField>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueItems {
+    id: String,
+    project_items: Nodes<ItemNode>,
+}
+
+#[derive(Deserialize)]
+struct ItemNode {
+    id: String,
+    project: Id,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveTargetRepository {
+    projects_v2: Nodes<ProjectWithField>,
+    issue: IssueItems,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MoveTarget {
+    pub project_id: String,
+    pub field_id: String,
+    pub option_id: String,
+    pub issue_id: String,
+    pub item_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum PrState {
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum RollupState {
+    Expected,
+    Error,
+    Failure,
+    Pending,
+    Success,
+}
+
+#[derive(Deserialize)]
+struct Rollup {
+    state: RollupState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommitStatus {
+    status_check_rollup: Option<Rollup>,
+}
+
+#[derive(Deserialize)]
+struct CommitNode {
+    commit: CommitStatus,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ReviewState {
+    Pending,
+    Commented,
+    Approved,
+    ChangesRequested,
+    Dismissed,
+}
+
+#[derive(Deserialize)]
+struct ReviewNode {
+    state: ReviewState,
+    author: Option<Login>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Resolved {
+    is_resolved: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullRequestNode {
+    number: u64,
+    title: String,
+    body: String,
+    url: String,
+    state: PrState,
+    is_draft: bool,
+    head_ref_name: String,
+    base_ref_name: String,
+    author: Option<Login>,
+    commits: Nodes<CommitNode>,
+    latest_reviews: Nodes<ReviewNode>,
+    review_threads: Nodes<Resolved>,
+}
+
+#[derive(Deserialize)]
+struct Search {
+    search: Nodes<PullRequestNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadNode {
+    id: String,
+    is_resolved: bool,
+    path: String,
+    line: Option<u32>,
+    original_line: Option<u32>,
+    diff_side: Side,
+    comments: Nodes<CommentNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadsPullRequest {
+    review_threads: Nodes<ThreadNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadsRepository {
+    pull_request: ThreadsPullRequest,
+}
+
+fn parse<T: DeserializeOwned>(json: &str) -> Result<T> {
+    let response: Data<T> = serde_json::from_str(json).context("read gh output")?;
+    Ok(response.data)
+}
+
+fn parse_repository<T: DeserializeOwned>(json: &str) -> Result<T> {
+    Ok(parse::<RepositoryData<T>>(json)?.repository)
+}
+
+fn login(author: Option<Login>) -> String {
+    author.map_or_else(|| GHOST.to_string(), |author| author.login)
+}
+
+fn issue_column(issue: &IssueNode, project: Option<&str>) -> Column {
+    if issue.state == IssueState::Closed {
+        return Column::Done;
+    }
+    project
+        .and_then(|id| {
+            issue
+                .project_items
+                .nodes
+                .iter()
+                .find(|item| item.project.id == id)
+        })
+        .and_then(|item| item.field_value_by_name.as_ref()?.name.as_deref())
+        .and_then(Column::from_title)
+        .unwrap_or(Column::Todo)
+}
+
+fn to_issue(node: IssueNode, project: Option<&str>) -> Issue {
+    let column = issue_column(&node, project);
+    Issue {
+        id: node.number,
+        title: node.title,
+        body: node.body,
+        column,
+        assignees: node.assignees.nodes.into_iter().map(|a| a.login).collect(),
+        labels: node.labels.nodes.into_iter().map(|l| l.name).collect(),
+        url: node.url,
+    }
+}
+
+fn to_comment(node: CommentNode) -> Comment {
+    Comment {
+        author: login(node.author),
+        body: node.body,
+        created_at: node.created_at,
+    }
+}
+
+fn first_project(projects: &Nodes<Id>) -> Option<&str> {
+    projects.nodes.first().map(|project| project.id.as_str())
+}
+
+pub fn parse_issues(json: &str, closed_since: &str) -> Result<Vec<Issue>> {
+    let repository: IssuesRepository = parse_repository(json)?;
+    let project = first_project(&repository.projects_v2);
+    let recently_closed = repository.closed.nodes.into_iter().filter(|issue| {
+        issue
+            .closed_at
+            .as_deref()
+            .is_some_and(|closed| closed >= closed_since)
+    });
+    Ok(repository
+        .open
+        .nodes
+        .into_iter()
+        .chain(recently_closed)
+        .map(|node| to_issue(node, project))
+        .collect())
+}
+
+pub fn parse_issue_detail(json: &str) -> Result<IssueDetail> {
+    let repository: IssueRepository = parse_repository(json)?;
+    let project = first_project(&repository.projects_v2);
+    let node = repository.issue;
+    Ok(IssueDetail {
+        issue: to_issue(node.issue, project),
+        comments: node.comments.nodes.into_iter().map(to_comment).collect(),
+        linked_mrs: node
+            .closed_by_pull_requests_references
+            .nodes
+            .into_iter()
+            .map(|pr| pr.number)
+            .collect(),
+    })
+}
+
+pub fn parse_move_target(json: &str, column: Column) -> Result<Option<MoveTarget>> {
+    let repository: MoveTargetRepository = parse_repository(json)?;
+    let Some(project) = repository.projects_v2.nodes.into_iter().next() else {
+        return Ok(None);
+    };
+    let Some(field) = project.field else {
+        bail!("The GitHub Project has no \"Status\" field.");
+    };
+    let Some(option) = field
+        .options
+        .into_iter()
+        .find(|option| option.name.eq_ignore_ascii_case(column.title()))
+    else {
+        bail!("The GitHub Project has no status \"{}\".", column.title());
+    };
+    let item_id = repository
+        .issue
+        .project_items
+        .nodes
+        .into_iter()
+        .find(|item| item.project.id == project.id)
+        .map(|item| item.id);
+    Ok(Some(MoveTarget {
+        project_id: project.id,
+        field_id: field.id,
+        option_id: option.id,
+        issue_id: repository.issue.id,
+        item_id,
+    }))
+}
+
+fn pipeline(commits: &Nodes<CommitNode>) -> Pipeline {
+    let Some(rollup) = commits
+        .nodes
+        .last()
+        .and_then(|node| node.commit.status_check_rollup.as_ref())
+    else {
+        return Pipeline::None;
+    };
+    match rollup.state {
+        RollupState::Expected => Pipeline::Pending,
+        RollupState::Pending => Pipeline::Running,
+        RollupState::Success => Pipeline::Passed,
+        RollupState::Failure | RollupState::Error => Pipeline::Failed,
+    }
+}
+
+fn to_merge_request(node: PullRequestNode) -> MergeRequest {
+    MergeRequest {
+        number: node.number,
+        title: node.title,
+        body: node.body,
+        author: login(node.author),
+        source_branch: node.head_ref_name,
+        target_branch: node.base_ref_name,
+        state: match node.state {
+            PrState::Open => MrState::Open,
+            PrState::Closed => MrState::Closed,
+            PrState::Merged => MrState::Merged,
+        },
+        draft: node.is_draft,
+        pipeline: pipeline(&node.commits),
+        approved_by: node
+            .latest_reviews
+            .nodes
+            .into_iter()
+            .filter(|review| review.state == ReviewState::Approved)
+            .map(|review| login(review.author))
+            .collect(),
+        unresolved_threads: node
+            .review_threads
+            .nodes
+            .iter()
+            .filter(|thread| !thread.is_resolved)
+            .count(),
+        url: node.url,
+    }
+}
+
+pub fn parse_pull_requests(json: &str) -> Result<Vec<MergeRequest>> {
+    let search: Search = parse(json)?;
+    Ok(search
+        .search
+        .nodes
+        .into_iter()
+        .map(to_merge_request)
+        .collect())
+}
+
+pub fn parse_threads(json: &str) -> Result<Vec<ReviewThread>> {
+    let repository: ThreadsRepository = parse_repository(json)?;
+    Ok(repository
+        .pull_request
+        .review_threads
+        .nodes
+        .into_iter()
+        .map(|node| ReviewThread {
+            id: node.id,
+            path: Some(node.path),
+            line: node.line.or(node.original_line),
+            side: match node.diff_side {
+                Side::Left => DiffSide::Old,
+                Side::Right => DiffSide::New,
+            },
+            resolved: node.is_resolved,
+            comments: node.comments.nodes.into_iter().map(to_comment).collect(),
+        })
+        .collect())
+}
+
+pub fn parse_created_issue_number(stdout: &str) -> Result<u64> {
+    let url = stdout.trim().lines().last().unwrap_or_default();
+    url.rsplit('/')
+        .next()
+        .and_then(|number| number.parse().ok())
+        .with_context(|| format!("gh issue create printed no issue link: {url}"))
+}
+
+pub fn with_scope_hint(error: anyhow::Error) -> anyhow::Error {
+    if !error.to_string().contains("scope") {
+        return error;
+    }
+    anyhow!("{error}\n{SCOPE_HINT}")
+}
+
+fn graphql_args(query: &str, vars: &[(&str, Value)]) -> Vec<String> {
+    let mut args = owned(&["api", "graphql", "-f", &format!("query={query}")]);
+    for (name, value) in vars {
+        match value {
+            Value::String(text) => args.extend(owned(&["-f", &format!("{name}={text}")])),
+            other => args.extend(owned(&["-F", &format!("{name}={other}")])),
+        }
+    }
+    args
+}
+
+pub fn create_issue_args(title: &str, body: &str) -> Vec<String> {
+    owned(&["issue", "create", "--title", title, "--body", body])
+}
+
+pub fn assign_to_me_args(id: u64) -> Vec<String> {
+    owned(&["issue", "edit", &id.to_string(), "--add-assignee", "@me"])
+}
+
+pub fn add_item_args(target: &MoveTarget) -> Vec<String> {
+    graphql_args(
+        ADD_ITEM_MUTATION,
+        &[
+            ("project", json!(target.project_id)),
+            ("content", json!(target.issue_id)),
+        ],
+    )
+}
+
+pub fn set_status_args(target: &MoveTarget, item_id: &str) -> Vec<String> {
+    graphql_args(
+        SET_STATUS_MUTATION,
+        &[
+            ("project", json!(target.project_id)),
+            ("item", json!(item_id)),
+            ("field", json!(target.field_id)),
+            ("option", json!(target.option_id)),
+        ],
+    )
+}
+
+pub fn review_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{owner_repo}/pulls/{number}/reviews"),
+        "--input",
+        "-",
+    ])
+}
+
+pub fn review_body(verdict: ReviewVerdict, body: &str, comments: &[DraftComment]) -> Value {
+    let event = match verdict {
+        ReviewVerdict::Approve => "APPROVE",
+        ReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+        ReviewVerdict::Comment => "COMMENT",
+    };
+    let comments: Vec<Value> = comments
+        .iter()
+        .map(|comment| {
+            json!({
+                "path": comment.path,
+                "line": comment.line,
+                "side": match comment.side {
+                    DiffSide::Old => "LEFT",
+                    DiffSide::New => "RIGHT",
+                },
+                "body": comment.body,
+            })
+        })
+        .collect();
+    json!({ "event": event, "body": body, "comments": comments })
+}
+
+fn search_query(owner_repo: &str, filter: &str) -> String {
+    format!("repo:{owner_repo} is:pr {filter}")
+}
+
+impl GitHub {
+    pub fn new(repo: PathBuf) -> Self {
+        Self { repo }
+    }
+
+    fn owner_repo(&self) -> Result<String> {
+        Ok(parse_remote(&origin(&self.repo)?).path)
+    }
+
+    fn repo_vars(&self) -> Result<Vec<(&'static str, Value)>> {
+        let owner_repo = self.owner_repo()?;
+        let (owner, name) = owner_repo
+            .split_once('/')
+            .with_context(|| format!("origin is not a GitHub repository: {owner_repo}"))?;
+        Ok(vec![("owner", json!(owner)), ("name", json!(name))])
+    }
+
+    fn gh(&self, args: &[String]) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        cli::run("gh", &args, &self.repo).map_err(with_scope_hint)
+    }
+
+    fn graphql(&self, query: &str, extra: &[(&'static str, Value)]) -> Result<String> {
+        let mut vars = self.repo_vars()?;
+        vars.extend_from_slice(extra);
+        self.gh(&graphql_args(query, &vars))
+    }
+
+    fn search(&self, filter: &str, first: u64) -> Result<Vec<MergeRequest>> {
+        let query = search_query(&self.owner_repo()?, filter);
+        let args = graphql_args(
+            PULL_REQUESTS_QUERY,
+            &[("q", json!(query)), ("first", json!(first))],
+        );
+        parse_pull_requests(&self.gh(&args)?)
+    }
+}
+
+impl Provider for GitHub {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::GitHub
+    }
+
+    fn issues(&self) -> Result<Vec<Issue>> {
+        let query = format!("{ISSUES_QUERY}\n{ISSUE_FRAGMENT}");
+        parse_issues(&self.graphql(&query, &[])?, &days_ago(RECENT_DAYS))
+    }
+
+    fn issue(&self, id: u64) -> Result<IssueDetail> {
+        let query = format!("{ISSUE_QUERY}\n{ISSUE_FRAGMENT}");
+        parse_issue_detail(&self.graphql(&query, &[("number", json!(id))])?)
+    }
+
+    fn create_issue(&self, title: &str, body: &str) -> Result<Issue> {
+        let number = parse_created_issue_number(&self.gh(&create_issue_args(title, body))?)?;
+        Ok(self.issue(number)?.issue)
+    }
+
+    fn move_issue(&self, id: u64, column: Column) -> Result<()> {
+        let json = self.graphql(MOVE_TARGET_QUERY, &[("number", json!(id))])?;
+        let Some(target) = parse_move_target(&json, column)? else {
+            log::info!("not moving issue #{id}: no GitHub Project is linked to this repository");
+            return Ok(());
+        };
+        let item_id = match &target.item_id {
+            Some(item_id) => item_id.clone(),
+            None => {
+                let added: Value = parse(&self.gh(&add_item_args(&target))?)?;
+                added["addProjectV2ItemById"]["item"]["id"]
+                    .as_str()
+                    .context("gh returned no project item")?
+                    .to_string()
+            }
+        };
+        self.gh(&set_status_args(&target, &item_id)).map(drop)
+    }
+
+    fn assign_to_me(&self, id: u64) -> Result<()> {
+        self.gh(&assign_to_me_args(id)).map(drop)
+    }
+
+    fn board_setup(&self) -> Result<BoardSetup> {
+        Ok(BoardSetup::Ready)
+    }
+
+    fn create_board_labels(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn merge_requests(&self, list: MrList) -> Result<Vec<MergeRequest>> {
+        let filter = match list {
+            MrList::ReviewRequested => "is:open review-requested:@me",
+            MrList::Mine => "is:open author:@me",
+        };
+        self.search(filter, OPEN_LIMIT)
+    }
+
+    fn recently_merged(&self) -> Result<Vec<MergeRequest>> {
+        self.search("is:merged author:@me sort:updated-desc", MERGED_LIMIT)
+    }
+
+    fn merge_request_for_branch(&self, branch: &str) -> Result<Option<MergeRequest>> {
+        let filter = format!("head:{branch} sort:created-desc");
+        Ok(self
+            .search(&filter, BRANCH_SEARCH_LIMIT)?
+            .into_iter()
+            .find(|mr| mr.source_branch == branch))
+    }
+
+    fn diff(&self, number: u64) -> Result<String> {
+        let number = number.to_string();
+        cli::run(
+            "gh",
+            &["pr", "diff", &number, "--color", "never"],
+            &self.repo,
+        )
+    }
+
+    fn threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
+        parse_threads(&self.graphql(THREADS_QUERY, &[("number", json!(number))])?)
+    }
+
+    fn submit_review(
+        &self,
+        number: u64,
+        verdict: ReviewVerdict,
+        body: &str,
+        comments: &[DraftComment],
+    ) -> Result<ReviewOutcome> {
+        let args = review_args(&self.owner_repo()?, number);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let input = review_body(verdict, body, comments).to_string();
+        cli::run_with_input("gh", &args, &self.repo, Some(&input))?;
+        Ok(ReviewOutcome::Posted)
+    }
+
+    fn head_ref(&self, number: u64) -> String {
+        format!("pull/{number}/head")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        crate::provider::fixture("github", name)
+    }
+
+    fn columns(issues: &[Issue]) -> Vec<(u64, Column)> {
+        issues
+            .iter()
+            .map(|issue| (issue.id, issue.column))
+            .collect()
+    }
+
+    #[test]
+    fn issues_take_their_column_from_the_linked_project_status() {
+        let issues = parse_issues(&fixture("issues.json"), "2026-11-01").unwrap();
+
+        assert_eq!(
+            columns(&issues),
+            [
+                (178, Column::Todo),
+                (187, Column::Todo),
+                (119, Column::InProgress),
+                (126, Column::Todo),
+                (188, Column::Done),
+                (182, Column::Done),
+                (133, Column::Done),
+            ]
+        );
+        assert_eq!(issues[1].assignees, ["user1"]);
+        assert_eq!(issues[0].labels, ["documentation"]);
+        assert_eq!(issues[0].url, "https://github.com/acme/shop/issues/178");
+    }
+
+    #[test]
+    fn issues_closed_before_the_cutoff_are_left_out() {
+        let issues = parse_issues(&fixture("issues.json"), "2026-11-10").unwrap();
+
+        let closed: Vec<u64> = issues
+            .iter()
+            .filter(|issue| issue.column == Column::Done)
+            .map(|issue| issue.id)
+            .collect();
+        assert_eq!(closed, [188]);
+    }
+
+    #[test]
+    fn without_a_project_open_issues_are_todo_and_closed_ones_done() {
+        let issues = parse_issues(&fixture("issues_no_project.json"), "2026-11-01").unwrap();
+
+        assert!(issues[..4].iter().all(|issue| issue.column == Column::Todo));
+        assert!(issues[4..].iter().all(|issue| issue.column == Column::Done));
+    }
+
+    #[test]
+    fn issue_detail_has_comments_and_closing_pull_requests() {
+        let detail = parse_issue_detail(&fixture("issue.json")).unwrap();
+
+        assert_eq!(detail.issue.id, 187);
+        assert_eq!(detail.issue.column, Column::Todo);
+        assert_eq!(
+            detail.comments,
+            [Comment {
+                author: "bob".to_string(),
+                body: "Should the cart keep items after logout?".to_string(),
+                created_at: "2026-11-20T09:00:00Z".to_string(),
+            }]
+        );
+        assert_eq!(detail.linked_mrs, [190]);
+    }
+
+    #[test]
+    fn move_target_matches_the_status_option_ignoring_case() {
+        let target = parse_move_target(&fixture("move_target.json"), Column::InProgress).unwrap();
+
+        assert_eq!(
+            target,
+            Some(MoveTarget {
+                project_id: "PVT_project1".to_string(),
+                field_id: "PVTSSF_status1".to_string(),
+                option_id: "opt_progress".to_string(),
+                issue_id: "I_issue187".to_string(),
+                item_id: Some("PVTI_item187".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn moving_to_a_status_the_project_lacks_is_an_error() {
+        let error = parse_move_target(&fixture("move_target.json"), Column::OnHold).unwrap_err();
+        assert!(error.to_string().contains("on hold"), "{error}");
+    }
+
+    #[test]
+    fn moving_without_a_linked_project_has_no_target() {
+        let json = r#"{"data":{"repository":{"projectsV2":{"nodes":[]},
+            "issue":{"id":"I_1","projectItems":{"nodes":[]}}}}}"#;
+
+        assert_eq!(parse_move_target(json, Column::Done).unwrap(), None);
+    }
+
+    #[test]
+    fn pull_requests_carry_pipeline_approvals_and_open_threads() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        let summary: Vec<_> = prs
+            .iter()
+            .map(|pr| (pr.number, pr.pipeline, pr.unresolved_threads, pr.state))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (13982, Pipeline::None, 14, MrState::Open),
+                (13899, Pipeline::Passed, 0, MrState::Open),
+                (13506, Pipeline::None, 4, MrState::Open),
+            ]
+        );
+        assert_eq!(
+            prs[1].source_branch,
+            "fix/13804-gh-issue-create-errors-after-successful"
+        );
+        assert_eq!(prs[1].target_branch, "trunk");
+    }
+
+    #[test]
+    fn merged_pull_requests_list_their_approvers() {
+        let prs = parse_pull_requests(&fixture("merged.json")).unwrap();
+
+        assert!(prs.iter().all(|pr| pr.state == MrState::Merged));
+        assert_eq!(prs[0].approved_by.len(), 1);
+        assert_eq!(prs[0].pipeline, Pipeline::Passed);
+    }
+
+    #[test]
+    fn rollup_states_map_to_pipeline_states() {
+        let cases = [
+            ("EXPECTED", Pipeline::Pending),
+            ("PENDING", Pipeline::Running),
+            ("SUCCESS", Pipeline::Passed),
+            ("FAILURE", Pipeline::Failed),
+            ("ERROR", Pipeline::Failed),
+        ];
+        for (state, expected) in cases {
+            let commits: Nodes<CommitNode> = serde_json::from_str(&format!(
+                r#"{{"nodes":[{{"commit":{{"statusCheckRollup":{{"state":"{state}"}}}}}}]}}"#
+            ))
+            .unwrap();
+            assert_eq!(pipeline(&commits), expected, "{state}");
+        }
+    }
+
+    #[test]
+    fn threads_have_file_line_side_and_resolved_flag() {
+        let threads = parse_threads(&fixture("threads.json")).unwrap();
+
+        assert_eq!(threads.len(), 7);
+        let first = &threads[0];
+        assert_eq!(first.path.as_deref(), Some("script/gen-winres.ps1"));
+        assert_eq!(first.line, Some(36));
+        assert_eq!(first.side, DiffSide::New);
+        assert!(first.resolved);
+        assert_eq!(first.comments.len(), 2);
+        assert_eq!(threads.iter().filter(|thread| !thread.resolved).count(), 4);
+    }
+
+    #[test]
+    fn the_created_issue_number_comes_from_the_printed_link() {
+        let stdout = "Creating issue in acme/shop\n\nhttps://github.com/acme/shop/issues/42\n";
+        assert_eq!(parse_created_issue_number(stdout).unwrap(), 42);
+    }
+
+    #[test]
+    fn a_missing_scope_error_gets_the_refresh_hint() {
+        let error = with_scope_hint(anyhow!(
+            "gh api graphql failed: requires the 'read:project' scope"
+        ));
+        assert!(error.to_string().contains("gh auth refresh -s project"));
+    }
+
+    #[test]
+    fn other_errors_get_no_hint() {
+        let error = with_scope_hint(anyhow!("gh api graphql failed: not found"));
+        assert_eq!(error.to_string(), "gh api graphql failed: not found");
+    }
+
+    #[test]
+    fn create_issue_passes_title_and_body() {
+        assert_eq!(
+            create_issue_args("Add cart", "Body"),
+            ["issue", "create", "--title", "Add cart", "--body", "Body"]
+        );
+    }
+
+    #[test]
+    fn assign_to_me_adds_the_current_user() {
+        assert_eq!(
+            assign_to_me_args(7),
+            ["issue", "edit", "7", "--add-assignee", "@me"]
+        );
+    }
+
+    fn target(item_id: Option<&str>) -> MoveTarget {
+        MoveTarget {
+            project_id: "P".to_string(),
+            field_id: "F".to_string(),
+            option_id: "O".to_string(),
+            issue_id: "I".to_string(),
+            item_id: item_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn set_status_sends_project_item_field_and_option() {
+        let args = set_status_args(&target(Some("ITEM")), "ITEM");
+
+        assert_eq!(args[..3], ["api", "graphql", "-f"]);
+        assert!(args[3].starts_with("query=mutation"));
+        assert_eq!(
+            args[4..],
+            [
+                "-f",
+                "project=P",
+                "-f",
+                "item=ITEM",
+                "-f",
+                "field=F",
+                "-f",
+                "option=O"
+            ]
+        );
+    }
+
+    #[test]
+    fn add_item_puts_the_issue_into_the_project() {
+        let args = add_item_args(&target(None));
+
+        assert!(args[3].contains("addProjectV2ItemById"));
+        assert_eq!(args[4..], ["-f", "project=P", "-f", "content=I"]);
+    }
+
+    #[test]
+    fn graphql_numbers_are_typed_fields() {
+        let args = graphql_args("q", &[("number", json!(12))]);
+        assert_eq!(args[4..], ["-F", "number=12"]);
+    }
+
+    #[test]
+    fn a_review_is_one_post_with_event_body_and_positioned_comments() {
+        let comments = [
+            DraftComment {
+                path: "src/a.rs".to_string(),
+                line: 3,
+                old_line: None,
+                side: DiffSide::New,
+                body: "Rename.".to_string(),
+            },
+            DraftComment {
+                path: "src/b.rs".to_string(),
+                line: 9,
+                old_line: None,
+                side: DiffSide::Old,
+                body: "Why removed?".to_string(),
+            },
+        ];
+
+        let body = review_body(ReviewVerdict::RequestChanges, "Please fix.", &comments);
+
+        assert_eq!(
+            body,
+            json!({
+                "event": "REQUEST_CHANGES",
+                "body": "Please fix.",
+                "comments": [
+                    {"path": "src/a.rs", "line": 3, "side": "RIGHT", "body": "Rename."},
+                    {"path": "src/b.rs", "line": 9, "side": "LEFT", "body": "Why removed?"},
+                ],
+            })
+        );
+        assert_eq!(
+            review_args("acme/shop", 12),
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/shop/pulls/12/reviews",
+                "--input",
+                "-"
+            ]
+        );
+    }
+
+    #[test]
+    fn approve_and_comment_verdicts_map_to_review_events() {
+        assert_eq!(
+            review_body(ReviewVerdict::Approve, "", &[])["event"],
+            "APPROVE"
+        );
+        assert_eq!(
+            review_body(ReviewVerdict::Comment, "", &[])["event"],
+            "COMMENT"
+        );
+    }
+
+    #[test]
+    fn search_queries_are_scoped_to_pull_requests_of_the_repo() {
+        assert_eq!(
+            search_query("acme/shop", "is:open author:@me"),
+            "repo:acme/shop is:pr is:open author:@me"
+        );
+    }
+
+    #[test]
+    fn head_ref_is_the_pull_head() {
+        assert_eq!(GitHub::new(PathBuf::new()).head_ref(12), "pull/12/head");
+    }
+}

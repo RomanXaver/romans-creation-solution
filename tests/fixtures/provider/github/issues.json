@@ -1,0 +1,214 @@
+{
+  "data": {
+    "repository": {
+      "projectsV2": {
+        "nodes": [
+          {
+            "id": "PVT_project1"
+          }
+        ]
+      },
+      "open": {
+        "nodes": [
+          {
+            "number": 178,
+            "title": "Update dependencies",
+            "body": "Body of issue 178.",
+            "url": "https://github.com/acme/shop/issues/178",
+            "state": "OPEN",
+            "closedAt": null,
+            "assignees": {
+              "nodes": []
+            },
+            "labels": {
+              "nodes": [
+                {
+                  "name": "documentation"
+                }
+              ]
+            },
+            "projectItems": {
+              "nodes": []
+            }
+          },
+          {
+            "number": 187,
+            "title": "Add cart page",
+            "body": "Body of issue 187.",
+            "url": "https://github.com/acme/shop/issues/187",
+            "state": "OPEN",
+            "closedAt": null,
+            "assignees": {
+              "nodes": [
+                {
+                  "login": "user1"
+                }
+              ]
+            },
+            "labels": {
+              "nodes": []
+            },
+            "projectItems": {
+              "nodes": [
+                {
+                  "project": {
+                    "id": "PVT_project1"
+                  },
+                  "fieldValueByName": {
+                    "name": "Todo"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 119,
+            "title": "Add search box",
+            "body": "Body of issue 119.",
+            "url": "https://github.com/acme/shop/issues/119",
+            "state": "OPEN",
+            "closedAt": null,
+            "assignees": {
+              "nodes": []
+            },
+            "labels": {
+              "nodes": [
+                {
+                  "name": "enhancement"
+                }
+              ]
+            },
+            "projectItems": {
+              "nodes": [
+                {
+                  "project": {
+                    "id": "PVT_project1"
+                  },
+                  "fieldValueByName": {
+                    "name": "In Progress"
+                  }
+                },
+                {
+                  "project": {
+                    "id": "PVT_other"
+                  },
+                  "fieldValueByName": {
+                    "name": "Done"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 126,
+            "title": "Verify e-mail addresses",
+            "body": "Body of issue 126.",
+            "url": "https://github.com/acme/shop/issues/126",
+            "state": "OPEN",
+            "closedAt": null,
+            "assignees": {
+              "nodes": [
+                {
+                  "login": "user1"
+                }
+              ]
+            },
+            "labels": {
+              "nodes": [
+                {
+                  "name": "enhancement"
+                }
+              ]
+            },
+            "projectItems": {
+              "nodes": [
+                {
+                  "project": {
+                    "id": "PVT_project1"
+                  },
+                  "fieldValueByName": {
+                    "name": "Todo"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "closed": {
+        "nodes": [
+          {
+            "number": 188,
+            "title": "Add order history",
+            "body": "Body of issue 188.",
+            "url": "https://github.com/acme/shop/issues/188",
+            "state": "CLOSED",
+            "closedAt": "2026-11-12T22:31:03Z",
+            "assignees": {
+              "nodes": [
+                {
+                  "login": "user1"
+                }
+              ]
+            },
+            "labels": {
+              "nodes": [
+                {
+                  "name": "enhancement"
+                },
+                {
+                  "name": "support"
+                }
+              ]
+            },
+            "projectItems": {
+              "nodes": []
+            }
+          },
+          {
+            "number": 182,
+            "title": "Delete old sessions",
+            "body": "Body of issue 182.",
+            "url": "https://github.com/acme/shop/issues/182",
+            "state": "CLOSED",
+            "closedAt": "2026-11-06T19:45:22Z",
+            "assignees": {
+              "nodes": [
+                {
+                  "login": "user1"
+                }
+              ]
+            },
+            "labels": {
+              "nodes": []
+            },
+            "projectItems": {
+              "nodes": []
+            }
+          },
+          {
+            "number": 133,
+            "title": "Validate checkout form",
+            "body": "Body of issue 133.",
+            "url": "https://github.com/acme/shop/issues/133",
+            "state": "CLOSED",
+            "closedAt": "2026-11-06T19:37:23Z",
+            "assignees": {
+              "nodes": []
+            },
+            "labels": {
+              "nodes": [
+                {
+                  "name": "enhancement"
+                }
+              ]
+            },
+            "projectItems": {
+              "nodes": []
+            }
+          }
+        ]
+      }
+    }
+  }
+}

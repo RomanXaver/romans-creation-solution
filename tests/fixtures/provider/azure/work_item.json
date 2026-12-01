@@ -1,0 +1,29 @@
+{
+  "fields": {
+    "System.AssignedTo": {
+      "displayName": "Alice Example",
+      "uniqueName": "alice@example.com"
+    },
+    "System.Description": "<div>Customers need a cart.</div>",
+    "System.Id": 12,
+    "System.State": "Active",
+    "System.Tags": "shop",
+    "System.Title": "Add cart",
+    "System.WorkItemType": "Task"
+  },
+  "id": 12,
+  "relations": [
+    {
+      "attributes": { "isLocked": false, "name": "Pull Request" },
+      "rel": "ArtifactLink",
+      "url": "vstfs:///Git/PullRequestId/6a7f2e4c-0000-0000-0000-000000000001%2F9b1d3c5e-0000-0000-0000-000000000002%2F42"
+    },
+    {
+      "attributes": { "isLocked": false, "name": "Parent" },
+      "rel": "System.LinkTypes.Hierarchy-Reverse",
+      "url": "https://dev.azure.com/acme/_apis/wit/workItems/3"
+    }
+  ],
+  "rev": 4,
+  "url": "https://dev.azure.com/acme/_apis/wit/workItems/12"
+}

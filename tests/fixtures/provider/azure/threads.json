@@ -1,0 +1,79 @@
+{
+  "count": 4,
+  "value": [
+    {
+      "comments": [
+        {
+          "author": { "displayName": "Bob Example", "uniqueName": "bob@example.com" },
+          "commentType": "text",
+          "content": "Rename this.",
+          "id": 1,
+          "publishedDate": "2026-11-26T10:00:00.000Z"
+        },
+        {
+          "author": { "displayName": "Alice Example", "uniqueName": "alice@example.com" },
+          "commentType": "text",
+          "content": "Why?",
+          "id": 2,
+          "publishedDate": "2026-11-26T11:00:00.000Z"
+        }
+      ],
+      "id": 7,
+      "isDeleted": false,
+      "status": "active",
+      "threadContext": {
+        "filePath": "/src/cart.rs",
+        "rightFileEnd": { "line": 40, "offset": 1 },
+        "rightFileStart": { "line": 40, "offset": 1 }
+      }
+    },
+    {
+      "comments": [
+        {
+          "author": { "displayName": "Bob Example", "uniqueName": "bob@example.com" },
+          "commentType": "text",
+          "content": "Keep this check.",
+          "id": 1,
+          "publishedDate": "2026-11-26T10:05:00.000Z"
+        }
+      ],
+      "id": 8,
+      "isDeleted": false,
+      "status": "fixed",
+      "threadContext": {
+        "filePath": "/src/old.rs",
+        "leftFileEnd": { "line": 12, "offset": 1 },
+        "leftFileStart": { "line": 12, "offset": 1 }
+      }
+    },
+    {
+      "comments": [
+        {
+          "author": { "displayName": "Carol Example", "uniqueName": "carol@example.com" },
+          "commentType": "text",
+          "content": "Please add a test.",
+          "id": 1,
+          "publishedDate": "2026-11-26T12:00:00.000Z"
+        }
+      ],
+      "id": 9,
+      "isDeleted": false,
+      "status": "active",
+      "threadContext": null
+    },
+    {
+      "comments": [
+        {
+          "author": { "displayName": "Microsoft.VisualStudio.Services.TFS" },
+          "commentType": "system",
+          "content": "Alice Example voted 10",
+          "id": 1,
+          "publishedDate": "2026-11-26T13:00:00.000Z"
+        }
+      ],
+      "id": 10,
+      "isDeleted": false,
+      "properties": {}
+    }
+  ]
+}

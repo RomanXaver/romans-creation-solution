@@ -1,0 +1,98 @@
+{
+  "data": {
+    "search": {
+      "nodes": [
+        {
+          "number": 13470,
+          "title": "Remove third-party license debris",
+          "body": "Description of PR 13470.",
+          "url": "https://github.com/cli/cli/pull/13470",
+          "state": "MERGED",
+          "isDraft": false,
+          "headRefName": "wm-remove-third-party-debris",
+          "baseRefName": "trunk",
+          "author": {
+            "login": "user8"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "state": "SUCCESS"
+                  }
+                }
+              }
+            ]
+          },
+          "latestReviews": {
+            "nodes": [
+              {
+                "state": "COMMENTED",
+                "author": {
+                  "login": "user3"
+                }
+              },
+              {
+                "state": "APPROVED",
+                "author": {
+                  "login": "user4"
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "nodes": []
+          }
+        },
+        {
+          "number": 14455,
+          "title": "Refreshable tokens (6/7): agent-task and CAPI per-request refresh",
+          "body": "Description of PR 14455.",
+          "url": "https://github.com/cli/cli/pull/14455",
+          "state": "MERGED",
+          "isDraft": false,
+          "headRefName": "babakks/refresh-token-c4-agent-task-capi",
+          "baseRefName": "trunk",
+          "author": {
+            "login": "user7"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "state": "SUCCESS"
+                  }
+                }
+              }
+            ]
+          },
+          "latestReviews": {
+            "nodes": [
+              {
+                "state": "COMMENTED",
+                "author": {
+                  "login": "user3"
+                }
+              },
+              {
+                "state": "APPROVED",
+                "author": {
+                  "login": "user8"
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "nodes": [
+              {
+                "isResolved": false
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

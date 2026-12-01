@@ -1,0 +1,667 @@
+use std::path::PathBuf;
+
+use gpui_kit::component::button::Button;
+use gpui_kit::component::diff::{DiffLinePosition, DiffSide as PaneSide};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+};
+
+use crate::paths;
+use crate::provider::{self, DiffSide, MergeRequest, MrList, Pipeline, ReviewThread, cache};
+use crate::ui::diff_pane::{DiffNote, DiffPane};
+use crate::ui::{error_banner, show_error, task_view};
+
+const LIST_WIDTH: f32 = 400.;
+const DESCRIPTION_HEIGHT: f32 = 200.;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MrEvent {
+    AddressComments {
+        mr: MergeRequest,
+        threads: Vec<ReviewThread>,
+    },
+    Merged {
+        merged: Vec<MergeRequest>,
+        open: Vec<MergeRequest>,
+    },
+    Review(MergeRequest),
+}
+
+pub struct MergeRequestsView {
+    repo_path: PathBuf,
+    repo: String,
+    review_requested: Vec<MergeRequest>,
+    mine: Vec<MergeRequest>,
+    selected: Option<u64>,
+    loading: bool,
+    fetched: bool,
+    error: Option<SharedString>,
+    diff: Entity<DiffPane>,
+    focus_handle: FocusHandle,
+    _cache_task: Task<()>,
+    refresh_task: Task<()>,
+    detail_task: Task<()>,
+    address_task: Task<()>,
+}
+
+fn cache_key(list: MrList) -> &'static str {
+    match list {
+        MrList::ReviewRequested => "merge-requests-review-requested",
+        MrList::Mine => "merge-requests-mine",
+    }
+}
+
+fn list_title(list: MrList) -> &'static str {
+    match list {
+        MrList::ReviewRequested => "Review requested",
+        MrList::Mine => "Mine",
+    }
+}
+
+fn pipeline_label(pipeline: Pipeline) -> Option<&'static str> {
+    match pipeline {
+        Pipeline::None => None,
+        Pipeline::Pending => Some("pipeline pending"),
+        Pipeline::Running => Some("pipeline running"),
+        Pipeline::Passed => Some("pipeline passed"),
+        Pipeline::Failed => Some("pipeline failed"),
+        Pipeline::Canceled => Some("pipeline canceled"),
+    }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn mr_summary(mr: &MergeRequest) -> String {
+    let mut parts = vec![format!("#{}", mr.number), mr.author.clone()];
+    parts.extend(pipeline_label(mr.pipeline).map(str::to_string));
+    parts.push(format!("{} unresolved", mr.unresolved_threads));
+    parts.push(plural(mr.approved_by.len(), "approval", "approvals"));
+    parts.join(" \u{b7} ")
+}
+
+fn pane_side(side: DiffSide) -> PaneSide {
+    match side {
+        DiffSide::Old => PaneSide::Original,
+        DiffSide::New => PaneSide::Modified,
+    }
+}
+
+fn thread_note(thread: &ReviewThread) -> Option<DiffNote> {
+    let (path, line) = (thread.path.as_ref()?, thread.line?);
+    let (first, replies) = thread.comments.split_first()?;
+    let title = if thread.resolved {
+        format!("{} \u{b7} resolved", first.author)
+    } else {
+        first.author.clone()
+    };
+    let body = std::iter::once(first.body.clone())
+        .chain(
+            replies
+                .iter()
+                .map(|reply| format!("{}: {}", reply.author, reply.body)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(DiffNote {
+        id: thread.id.clone().into(),
+        position: DiffLinePosition::new(path.clone(), pane_side(thread.side), line as usize),
+        title: title.into(),
+        body: body.into(),
+    })
+}
+
+fn thread_notes(threads: &[ReviewThread]) -> Vec<DiffNote> {
+    threads.iter().filter_map(thread_note).collect()
+}
+
+impl MergeRequestsView {
+    pub fn new(
+        repo_path: PathBuf,
+        repo: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let dir = paths::provider_cache_dir(&repo);
+        let cached = cx.background_spawn(async move {
+            (
+                cache::load::<Vec<MergeRequest>>(&dir, cache_key(MrList::ReviewRequested)),
+                cache::load::<Vec<MergeRequest>>(&dir, cache_key(MrList::Mine)),
+            )
+        });
+        let cache_task = cx.spawn_in(window, async move |this, cx| {
+            let (review_requested, mine) = cached.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.fetched {
+                    return;
+                }
+                this.review_requested = review_requested.unwrap_or_default();
+                this.mine = mine.unwrap_or_default();
+                cx.notify();
+            });
+        });
+        let mut view = Self {
+            repo_path,
+            repo,
+            review_requested: Vec::new(),
+            mine: Vec::new(),
+            selected: None,
+            loading: false,
+            fetched: false,
+            error: None,
+            diff: cx.new(DiffPane::new),
+            focus_handle: cx.focus_handle(),
+            _cache_task: cache_task,
+            refresh_task: Task::ready(()),
+            detail_task: Task::ready(()),
+            address_task: Task::ready(()),
+        };
+        view.refresh(window, cx);
+        view
+    }
+
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.loading = true;
+        cx.notify();
+        let repo = self.repo_path.clone();
+        let dir = paths::provider_cache_dir(&self.repo);
+        let fetch = cx.background_spawn(async move {
+            let provider = provider::for_repo(&repo)?;
+            let review_requested = provider.merge_requests(MrList::ReviewRequested)?;
+            let mine = provider.merge_requests(MrList::Mine)?;
+            let merged = provider.recently_merged()?;
+            for (list, items) in [
+                (MrList::ReviewRequested, &review_requested),
+                (MrList::Mine, &mine),
+            ] {
+                if let Err(err) = cache::save(&dir, cache_key(list), items) {
+                    log::warn!("could not cache merge requests: {err:#}");
+                }
+            }
+            anyhow::Ok((review_requested, mine, merged))
+        });
+        self.refresh_task = cx.spawn_in(window, async move |this, cx| {
+            let result = fetch.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.loading = false;
+                match result {
+                    Ok((review_requested, mine, merged)) => {
+                        let open = mine.clone();
+                        this.install(review_requested, mine, cx);
+                        cx.emit(MrEvent::Merged { merged, open });
+                    }
+                    Err(err) => show_error(
+                        &mut this.error,
+                        format!("Could not load merge requests: {err:#}"),
+                        window,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn install(
+        &mut self,
+        review_requested: Vec<MergeRequest>,
+        mine: Vec<MergeRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        self.fetched = true;
+        self.error = None;
+        self.review_requested = review_requested;
+        self.mine = mine;
+        if self.selected_mr().is_none() {
+            self.selected = None;
+            self.detail_task = Task::ready(());
+            self.diff.update(cx, |diff, cx| diff.clear(cx));
+        }
+    }
+
+    fn find(&self, number: u64) -> Option<&MergeRequest> {
+        self.review_requested
+            .iter()
+            .chain(&self.mine)
+            .find(|mr| mr.number == number)
+    }
+
+    fn selected_mr(&self) -> Option<&MergeRequest> {
+        self.find(self.selected?)
+    }
+
+    fn select(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected == Some(number) {
+            return;
+        }
+        self.selected = Some(number);
+        self.diff.update(cx, |diff, cx| {
+            diff.clear(cx);
+            diff.set_notes(Vec::new(), cx);
+        });
+        cx.notify();
+        let repo = self.repo_path.clone();
+        let load = cx.background_spawn(async move {
+            let provider = provider::for_repo(&repo)?;
+            anyhow::Ok((provider.diff(number)?, provider.threads(number)?))
+        });
+        self.detail_task = cx.spawn_in(window, async move |this, cx| {
+            let result = load.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((patch, threads)) => this.diff.update(cx, |diff, cx| {
+                    diff.set_patch(&patch, cx);
+                    diff.set_notes(thread_notes(&threads), cx);
+                }),
+                Err(err) => {
+                    this.selected = None;
+                    show_error(
+                        &mut this.error,
+                        format!("Could not load merge request #{number}: {err:#}"),
+                        window,
+                        cx,
+                    );
+                }
+            });
+        });
+    }
+
+    fn address_comments(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mr) = self.mine.iter().find(|mr| mr.number == number).cloned() else {
+            return;
+        };
+        let repo = self.repo_path.clone();
+        let load = cx.background_spawn(async move { provider::for_repo(&repo)?.threads(number) });
+        self.address_task = cx.spawn_in(window, async move |this, cx| {
+            let result = load.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let threads = match result {
+                    Ok(threads) => threads,
+                    Err(err) => {
+                        show_error(
+                            &mut this.error,
+                            format!("Could not load the threads of #{number}: {err:#}"),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let threads: Vec<ReviewThread> = threads
+                    .into_iter()
+                    .filter(|thread| !thread.resolved)
+                    .collect();
+                if threads.is_empty() {
+                    window.push_notification(
+                        Notification::info(format!("#{number} has no unresolved threads")),
+                        cx,
+                    );
+                    return;
+                }
+                cx.emit(MrEvent::AddressComments { mr, threads });
+            });
+        });
+    }
+
+    fn render_row(
+        &self,
+        list: MrList,
+        ix: usize,
+        mr: &MergeRequest,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let number = mr.number;
+        let can_address = list == MrList::Mine && mr.unresolved_threads > 0;
+        let can_review = list == MrList::ReviewRequested;
+        ListItem::new((list_title(list), ix))
+            .px_3()
+            .py_1()
+            .selected(self.selected == Some(number))
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .when(mr.draft, |this| {
+                                this.child(Tag::secondary().small().child("Draft"))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(mr.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(mr_summary(mr)),
+                    )
+                    .when(can_address, |this| {
+                        this.child(
+                            h_flex().child(
+                                Button::new(("address", number))
+                                    .label("Address comments")
+                                    .small()
+                                    .outline()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.address_comments(number, window, cx)
+                                    })),
+                            ),
+                        )
+                    })
+                    .when(can_review, |this| {
+                        this.child(h_flex().child(self.review_button(("review", number), mr, cx)))
+                    }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.select(number, window, cx)))
+            .into_any_element()
+    }
+
+    fn render_list(&self, list: MrList, cx: &Context<Self>) -> AnyElement {
+        let items = match list {
+            MrList::ReviewRequested => &self.review_requested,
+            MrList::Mine => &self.mine,
+        };
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(ix, mr)| self.render_row(list, ix, mr, cx))
+            .collect::<Vec<_>>();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h_8()
+                    .px_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .text_sm()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(list_title(list)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(items.len().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .id(list_title(list))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    fn review_button(
+        &self,
+        id: impl Into<ElementId>,
+        mr: &MergeRequest,
+        cx: &Context<Self>,
+    ) -> Button {
+        let mr = mr.clone();
+        Button::new(id)
+            .label("Review")
+            .small()
+            .outline()
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(MrEvent::Review(mr.clone()))))
+    }
+
+    fn render_detail(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(mr) = self.selected_mr() else {
+            return task_view::placeholder("Select a merge request", cx);
+        };
+        let review_requested = self
+            .review_requested
+            .iter()
+            .any(|requested| requested.number == mr.number);
+        let header = v_flex()
+            .flex_none()
+            .p_3()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .when(mr.draft, |this| {
+                        this.child(Tag::secondary().small().child("Draft"))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(mr.title.clone()),
+                    )
+                    .when(review_requested, |this| {
+                        this.child(self.review_button("review-selected", mr, cx))
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{} \u{b7} {} \u{2192} {}",
+                        mr_summary(mr),
+                        mr.source_branch,
+                        mr.target_branch
+                    )),
+            )
+            .when(!mr.body.trim().is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("mr-description")
+                        .max_h(px(DESCRIPTION_HEIGHT))
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .child(TextView::markdown(("mr-body", mr.number), mr.body.clone())),
+                )
+            });
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(div().flex_1().min_h_0().child(self.diff.clone()))
+            .into_any_element()
+    }
+}
+
+impl EventEmitter<MrEvent> for MergeRequestsView {}
+
+impl Focusable for MergeRequestsView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for MergeRequestsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let toolbar = h_flex()
+            .flex_none()
+            .h_10()
+            .px_4()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(format!("Merge requests \u{2014} {}", self.repo)),
+            )
+            .child(
+                Button::new("refresh-merge-requests")
+                    .label("Refresh")
+                    .small()
+                    .outline()
+                    .loading(self.loading)
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            );
+        v_flex()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .child(toolbar)
+            .when_some(self.error.clone(), |this, error| {
+                this.child(error_banner(error, cx))
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .flex_none()
+                            .w(px(LIST_WIDTH))
+                            .h_full()
+                            .border_r_1()
+                            .border_color(cx.theme().border)
+                            .child(self.render_list(MrList::ReviewRequested, cx))
+                            .child(self.render_list(MrList::Mine, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_detail(cx)),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{Comment, MrState};
+
+    fn comment(author: &str, body: &str) -> Comment {
+        Comment {
+            author: author.to_string(),
+            body: body.to_string(),
+            created_at: String::new(),
+        }
+    }
+
+    fn thread(path: Option<&str>, line: Option<u32>, comments: Vec<Comment>) -> ReviewThread {
+        ReviewThread {
+            id: "t1".to_string(),
+            path: path.map(str::to_string),
+            line,
+            side: DiffSide::Old,
+            resolved: false,
+            comments,
+        }
+    }
+
+    fn merge_request() -> MergeRequest {
+        MergeRequest {
+            number: 12,
+            title: "Add cart".to_string(),
+            body: String::new(),
+            author: "alice".to_string(),
+            source_branch: "feat/12-add-cart".to_string(),
+            target_branch: "main".to_string(),
+            state: MrState::Open,
+            draft: false,
+            pipeline: Pipeline::Passed,
+            approved_by: vec!["bob".to_string()],
+            unresolved_threads: 2,
+            url: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_thread_on_a_line_becomes_a_note_on_that_line_and_side() {
+        let threads = [thread(
+            Some("src/cart.rs"),
+            Some(7),
+            vec![comment("bob", "Rename this"), comment("alice", "Done")],
+        )];
+
+        let notes = thread_notes(&threads);
+
+        assert_eq!(
+            notes,
+            vec![DiffNote {
+                id: "t1".into(),
+                position: DiffLinePosition::new("src/cart.rs", PaneSide::Original, 7),
+                title: "bob".into(),
+                body: "Rename this\n\nalice: Done".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_resolved_thread_says_so_in_its_title() {
+        let mut resolved = thread(Some("a.rs"), Some(1), vec![comment("bob", "Ok")]);
+        resolved.resolved = true;
+
+        let notes = thread_notes(&[resolved]);
+
+        assert_eq!(notes[0].title, "bob \u{b7} resolved");
+    }
+
+    #[test]
+    fn threads_without_a_line_or_comments_get_no_note() {
+        let threads = [
+            thread(None, None, vec![comment("bob", "General remark")]),
+            thread(Some("a.rs"), None, vec![comment("bob", "File remark")]),
+            thread(Some("a.rs"), Some(3), Vec::new()),
+        ];
+
+        assert!(thread_notes(&threads).is_empty());
+    }
+
+    #[test]
+    fn the_summary_lists_number_author_pipeline_threads_and_approvals() {
+        assert_eq!(
+            mr_summary(&merge_request()),
+            "#12 \u{b7} alice \u{b7} pipeline passed \u{b7} 2 unresolved \u{b7} 1 approval"
+        );
+    }
+
+    #[test]
+    fn the_summary_leaves_out_a_missing_pipeline() {
+        let mr = MergeRequest {
+            pipeline: Pipeline::None,
+            approved_by: Vec::new(),
+            ..merge_request()
+        };
+
+        assert_eq!(
+            mr_summary(&mr),
+            "#12 \u{b7} alice \u{b7} 2 unresolved \u{b7} 0 approvals"
+        );
+    }
+}

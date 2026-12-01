@@ -1,0 +1,52 @@
+{
+  "data": {
+    "currentUser": {
+      "list": {
+        "nodes": [
+          {
+            "iid": "20",
+            "title": "Fix cart totals",
+            "description": "Description of MR 20.",
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/20",
+            "state": "merged",
+            "draft": false,
+            "sourceBranch": "feat/20-cart-totals",
+            "targetBranch": "main",
+            "author": {
+              "username": "user9"
+            },
+            "headPipeline": null,
+            "approvedBy": {
+              "nodes": [
+                {
+                  "username": "bob"
+                }
+              ]
+            },
+            "resolvableDiscussionsCount": 3,
+            "resolvedDiscussionsCount": 1
+          },
+          {
+            "iid": "19",
+            "title": "Fix cart totals",
+            "description": "Description of MR 19.",
+            "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/19",
+            "state": "merged",
+            "draft": true,
+            "sourceBranch": "feat/20-cart-totals",
+            "targetBranch": "main",
+            "author": {
+              "username": "user9"
+            },
+            "headPipeline": null,
+            "approvedBy": {
+              "nodes": []
+            },
+            "resolvableDiscussionsCount": 0,
+            "resolvedDiscussionsCount": 0
+          }
+        ]
+      }
+    }
+  }
+}
