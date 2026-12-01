@@ -28,6 +28,7 @@ use crate::env::task_env;
 use crate::model::{
     AppState, Selection, Task, TaskId, View, WindowGeometry, WorkspaceId, unix_now,
 };
+use crate::stages::active_stage;
 use crate::stages::checks::CheckRuns;
 use crate::stages::flow::TaskFiles;
 use crate::stages::workflow::{Workflow, default_workflow, load_workflow};
@@ -998,35 +999,72 @@ impl AppView {
         }
     }
 
+    fn status_thread(&self, task: &Task, cx: &App) -> Option<Entity<AgentThread>> {
+        self.agents
+            .get(&task.id)
+            .and_then(|agent| agent.read(cx).active_thread(cx))
+            .or_else(|| open_thread(self.hub.read(cx), task.id, cx))
+    }
+
+    fn probe_status_settings(&self, cx: &mut Context<Self>) {
+        let Some((workspace, task)) = state::selected_task(&self.state) else {
+            return;
+        };
+        let thread = self.status_thread(task, cx);
+        let record = thread.as_ref().map(|thread| thread.read(cx).record());
+        if record.is_some_and(|record| !record.settings.is_empty()) {
+            return;
+        }
+        let Some(agent) = status_bar::shown_agent(
+            record,
+            active_stage(&self.workflow, task),
+            self.hub.read(cx).agents(),
+        )
+        .map(ToString::to_string) else {
+            return;
+        };
+        self.hub.update(cx, |hub, cx| {
+            hub.probe_settings(&agent, &workspace.repo_path, &workspace.name, cx)
+        });
+    }
+
     fn render_status_bar(&self, cx: &Context<Self>) -> gpui_kit::AnyElement {
         let task = state::selected_task(&self.state);
         let hub = self.hub.read(cx);
-        let thread = task.and_then(|(_, task)| {
-            self.agents
-                .get(&task.id)
-                .and_then(|agent| agent.read(cx).active_thread(cx))
-                .or_else(|| open_thread(hub, task.id, cx))
-        });
+        let thread = task.and_then(|(_, task)| self.status_thread(task, cx));
         let view = cx.entity();
         let update = status_bar::update_segment(
             self.update_status,
             move |window, cx| view.update(cx, |this, cx| this.confirm_update(window, cx)),
             cx,
         );
-        let picked = thread.clone();
-        status_bar::render_status_bar(
-            task,
-            thread.as_ref().map(|thread| thread.read(cx).record()),
-            hub.limits(),
-            unix_now(),
-            update,
+        let record = thread.as_ref().map(|thread| thread.read(cx).record());
+        let agent = task
+            .and_then(|(_, task)| {
+                status_bar::shown_agent(record, active_stage(&self.workflow, task), hub.agents())
+            })
+            .map(ToString::to_string);
+        let remembered = agent
+            .as_deref()
+            .map(|agent| hub.offered(agent))
+            .unwrap_or_default();
+        let (picked, hub_entity) = (thread.clone(), self.hub.clone());
+        let settings = status_bar::setting_segments(
+            record,
+            remembered,
             move |kind, value, _, cx| {
                 if let Some(thread) = &picked {
                     thread.update(cx, |thread, cx| thread.set_setting(kind, value, cx));
+                    return;
                 }
+                let Some(agent) = &agent else {
+                    return;
+                };
+                hub_entity.update(cx, |hub, cx| hub.record_default(agent, kind, value, cx));
             },
             cx,
-        )
+        );
+        status_bar::render_status_bar(task, record, settings, hub.limits(), unix_now(), update, cx)
     }
 }
 
@@ -1109,6 +1147,7 @@ impl Render for AppView {
         let content = self.render_content(window, cx);
         let needs_you = self.inbox_items(cx).len();
         let sidebar = sidebar::render_sidebar(&self.state, needs_you, &self.hub, &view, window, cx);
+        self.probe_status_settings(cx);
         let status_bar = self.render_status_bar(cx);
         v_flex()
             .id("rcs-app")

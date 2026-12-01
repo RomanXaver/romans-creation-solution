@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -8,16 +9,23 @@ use gpui_kit::{
     Anchor, AnyElement, App, Hsla, IntoElement, ParentElement as _, Styled as _, Window, div,
 };
 
+use crate::agents::config::AgentConfig;
 use crate::agents::thread::{
-    ContextUsage, SessionSetting, SettingChoice, SettingKind, ThreadRecord,
+    ContextUsage, SessionSetting, SettingChoice, SettingKind, ThreadRecord, with_picks,
 };
 use crate::model::{Task, Workspace};
+use crate::stages::workflow::StageConfig;
 use crate::usage::{
     BAR_CELLS, Level, LimitStatus, LimitWindow, Limits, RateLimit, age_text, context_percent,
     filled_cells, level, local_clock_text, model_label, percent_text, tokens_text,
 };
 
 type OnSetting = Rc<dyn Fn(SettingKind, String, &mut Window, &mut App)>;
+
+pub struct SettingSegments {
+    pub model: Option<AnyElement>,
+    pub effort: Option<AnyElement>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UpdateStatus {
@@ -52,24 +60,72 @@ pub fn is_current(setting: &SessionSetting, choice: &SettingChoice) -> bool {
     choice.value == setting.current
 }
 
+pub fn shown_agent<'a>(
+    thread: Option<&'a ThreadRecord>,
+    stage: Option<&'a StageConfig>,
+    agents: &'a [AgentConfig],
+) -> Option<&'a str> {
+    if let Some(record) = thread {
+        return Some(&record.agent);
+    }
+    stage
+        .map(|stage| stage.agent.as_str())
+        .or_else(|| agents.first().map(|config| config.name.as_str()))
+}
+
+pub fn shown_settings(
+    thread: Option<&ThreadRecord>,
+    remembered: BTreeMap<SettingKind, SessionSetting>,
+) -> BTreeMap<SettingKind, SessionSetting> {
+    let Some(record) = thread else {
+        return remembered;
+    };
+    if !record.settings.is_empty() {
+        return record.settings.clone();
+    }
+    with_picks(
+        remembered,
+        record.requested_model.as_deref(),
+        record.requested_effort.as_deref(),
+    )
+}
+
+pub fn setting_segments(
+    thread: Option<&ThreadRecord>,
+    remembered: BTreeMap<SettingKind, SessionSetting>,
+    on_setting: impl Fn(SettingKind, String, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> SettingSegments {
+    let on_setting: OnSetting = Rc::new(on_setting);
+    let settings = shown_settings(thread, remembered);
+    let segment = |kind| match settings.get(&kind) {
+        Some(setting) => Some(setting_element(setting, kind, &on_setting)),
+        None => thread
+            .and_then(|record| model_text(record, kind))
+            .map(|label| text(label, cx.theme().foreground)),
+    };
+    SettingSegments {
+        model: segment(SettingKind::Model),
+        effort: segment(SettingKind::Effort),
+    }
+}
+
 pub fn render_status_bar(
     task: Option<(&Workspace, &Task)>,
     thread: Option<&ThreadRecord>,
+    settings: SettingSegments,
     limits: &Limits,
     now: u64,
     update: Option<AnyElement>,
-    on_setting: impl Fn(SettingKind, String, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
-    let on_setting: OnSetting = Rc::new(on_setting);
-    let setting = |kind| thread.and_then(|thread| setting_element(thread, kind, &on_setting, cx));
     let [five_hour, week] = limits.windows().map(|(window, limit)| match limit {
         Some(limit) => limit_segment(limit, now, cx),
         None => empty_limit_segment(window, cx),
     });
     let segments = [
-        setting(SettingKind::Model),
-        setting(SettingKind::Effort),
+        settings.model,
+        settings.effort,
         thread
             .and_then(|thread| thread.context)
             .and_then(|context| context_segment(context, cx)),
@@ -110,40 +166,32 @@ pub fn update_segment(
 }
 
 fn setting_element(
-    record: &ThreadRecord,
+    setting: &SessionSetting,
     kind: SettingKind,
     on_setting: &OnSetting,
-    cx: &App,
-) -> Option<AnyElement> {
-    let Some(setting) = record.settings.get(&kind) else {
-        return model_text(record, kind).map(|label| text(label, cx.theme().foreground));
-    };
+) -> AnyElement {
     let id = match kind {
         SettingKind::Model => "model-setting",
         SettingKind::Effort => "effort-setting",
     };
     let on_setting = on_setting.clone();
     let setting = setting.clone();
-    Some(
-        Button::new(id)
-            .ghost()
-            .xsmall()
-            .label(setting.current_name().to_string())
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                setting.choices.iter().fold(menu, |menu, choice| {
-                    let on_setting = on_setting.clone();
-                    let value = choice.value.clone();
-                    menu.item(
-                        PopupMenuItem::new(choice.name.clone())
-                            .checked(is_current(&setting, choice))
-                            .on_click(move |_, window, cx| {
-                                on_setting(kind, value.clone(), window, cx)
-                            }),
-                    )
-                })
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .label(setting.current_name().to_string())
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            setting.choices.iter().fold(menu, |menu, choice| {
+                let on_setting = on_setting.clone();
+                let value = choice.value.clone();
+                menu.item(
+                    PopupMenuItem::new(choice.name.clone())
+                        .checked(is_current(&setting, choice))
+                        .on_click(move |_, window, cx| on_setting(kind, value.clone(), window, cx)),
+                )
             })
-            .into_any_element(),
-    )
+        })
+        .into_any_element()
 }
 
 fn context_segment(context: ContextUsage, cx: &App) -> Option<AnyElement> {
@@ -256,7 +304,9 @@ fn level_color(level: Level, theme: &Theme) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::config::default_agents;
     use crate::model::TaskId;
+    use crate::stages::workflow::default_workflow;
 
     fn record() -> ThreadRecord {
         ThreadRecord::new(
@@ -318,6 +368,108 @@ mod tests {
     #[test]
     fn nothing_known_shows_no_model() {
         assert_eq!(model_text(&record(), SettingKind::Model), None);
+    }
+
+    fn models(current: &str) -> BTreeMap<SettingKind, SessionSetting> {
+        BTreeMap::from([(
+            SettingKind::Model,
+            setting(current, &[("opus", "Opus"), ("sonnet", "Sonnet")]),
+        )])
+    }
+
+    #[test]
+    fn live_settings_win_over_remembered_ones() {
+        let mut record = record();
+        record.settings = models("opus");
+        record.requested_model = Some("sonnet".to_string());
+
+        assert_eq!(
+            shown_settings(Some(&record), models("sonnet")),
+            models("opus")
+        );
+    }
+
+    #[test]
+    fn a_thread_without_live_settings_shows_its_requested_model_in_the_remembered_list() {
+        let mut record = record();
+        record.requested_model = Some("sonnet".to_string());
+
+        assert_eq!(
+            shown_settings(Some(&record), models("opus")),
+            models("sonnet")
+        );
+    }
+
+    #[test]
+    fn a_thread_without_a_request_keeps_the_remembered_pick() {
+        assert_eq!(
+            shown_settings(Some(&record()), models("opus")),
+            models("opus")
+        );
+    }
+
+    #[test]
+    fn no_thread_shows_the_remembered_lists_as_given() {
+        assert_eq!(shown_settings(None, models("opus")), models("opus"));
+    }
+
+    #[test]
+    fn nothing_remembered_shows_no_settings() {
+        assert!(shown_settings(Some(&record()), BTreeMap::new()).is_empty());
+        assert!(shown_settings(None, BTreeMap::new()).is_empty());
+    }
+
+    fn agents(names: &[&str]) -> Vec<AgentConfig> {
+        names
+            .iter()
+            .map(|name| AgentConfig {
+                name: name.to_string(),
+                ..default_agents().remove(0)
+            })
+            .collect()
+    }
+
+    fn stage_run_by(agent: &str) -> StageConfig {
+        StageConfig {
+            agent: agent.to_string(),
+            ..default_workflow().stages.remove(0)
+        }
+    }
+
+    #[test]
+    fn the_list_shown_is_the_thread_s_agent() {
+        let mut record = record();
+        record.agent = "codex".to_string();
+
+        assert_eq!(
+            shown_agent(
+                Some(&record),
+                Some(&stage_run_by("gemini")),
+                &agents(&["claude", "codex"])
+            ),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn without_a_thread_a_stage_waiting_for_start_shows_its_agent() {
+        assert_eq!(
+            shown_agent(
+                None,
+                Some(&stage_run_by("codex")),
+                &agents(&["claude", "codex"])
+            ),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn without_a_thread_or_stage_the_list_shown_is_the_first_configured_agent() {
+        assert_eq!(
+            shown_agent(None, None, &agents(&["claude", "codex"])),
+            Some("claude")
+        );
+        assert_eq!(shown_agent(None, None, &[]), None);
     }
 
     #[test]

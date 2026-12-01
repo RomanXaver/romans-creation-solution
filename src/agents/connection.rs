@@ -8,6 +8,7 @@ use agent_client_protocol::v1::{self, schema as acp};
 use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo, ErrorCode};
 use async_process::ChildStderr;
 use futures::channel::{mpsc, oneshot};
+use futures::future::Either;
 use futures::io::BufReader;
 use futures::{AsyncBufReadExt as _, StreamExt as _};
 use gpui_kit::{AppContext as _, AsyncApp, Context, EventEmitter, Task, WeakEntity};
@@ -23,6 +24,7 @@ use crate::process::GroupProcess;
 use crate::usage::{RateLimit, reported_limit};
 
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const ALLOW_FILE_ACCESS: &str = "allow";
 const REJECT_FILE_ACCESS: &str = "reject";
 
@@ -209,6 +211,10 @@ impl AgentThread {
 
     pub fn record(&self) -> &ThreadRecord {
         &self.record
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
     }
 
     pub fn set_setting(&mut self, kind: SettingKind, value: String, cx: &mut Context<Self>) {
@@ -777,14 +783,69 @@ pub(crate) async fn run_client(
         .await
 }
 
-pub(crate) async fn start_session(
-    connection: &v1::ConnectionTo<Agent>,
+pub(crate) async fn probe_settings(
+    config: &AgentConfig,
     cwd: &Path,
-    resume: Option<String>,
-    model: Option<&str>,
-    effort: Option<&str>,
-    events: &mpsc::UnboundedSender<AgentEvent>,
-) -> agent_client_protocol::Result<acp::SessionId> {
+    env: &HashMap<String, String>,
+    cx: &AsyncApp,
+) -> Result<BTreeMap<SettingKind, SessionSetting>, String> {
+    let mut process = spawn_agent(config, cwd, env, &HashMap::new())
+        .map_err(|error| format!("Could not start {}: {error}", config.title))?;
+    let stdin = process.child.stdin.take().expect("stdin is piped");
+    let stdout = process.child.stdout.take().expect("stdout is piped");
+    let stderr = process.child.stderr.take().expect("stderr is piped");
+    cx.background_spawn(log_stderr(stderr)).detach();
+    let deadline = cx.background_executor().timer(PROBE_TIMEOUT);
+    match probe_over(ByteStreams::new(stdin, stdout), cwd, deadline).await {
+        Some(probed) => probed.map_err(|error| describe_error(config, &error)),
+        None => Err(format!(
+            "{} did not answer within {PROBE_TIMEOUT:?}",
+            config.title
+        )),
+    }
+}
+
+async fn probe_over(
+    transport: impl ConnectTo<Client> + 'static,
+    cwd: &Path,
+    deadline: impl Future<Output = ()>,
+) -> Option<agent_client_protocol::Result<BTreeMap<SettingKind, SessionSetting>>> {
+    let (events, _) = mpsc::unbounded();
+    let (connected_tx, connected_rx) = oneshot::channel();
+    let client = run_client(transport, Vec::new(), events, connected_tx);
+    let probe = async {
+        let connection = connected_rx
+            .await
+            .map_err(|_| agent_client_protocol::Error::internal_error())?;
+        initialize(&connection).await?;
+        let session = connection
+            .send_request(acp::NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        Ok(session_settings(
+            &session.config_options.unwrap_or_default(),
+        ))
+    };
+    let answered = async {
+        futures::pin_mut!(client, probe);
+        match futures::future::select(client, probe).await {
+            Either::Left((ended, _)) => {
+                ended?;
+                Err(agent_client_protocol::Error::internal_error())
+            }
+            Either::Right((settings, _)) => settings,
+        }
+    };
+    futures::pin_mut!(answered, deadline);
+    match futures::future::select(answered, deadline).await {
+        Either::Left((settings, _)) => Some(settings),
+        Either::Right(((), _)) => None,
+    }
+}
+
+async fn initialize(
+    connection: &v1::ConnectionTo<Agent>,
+) -> agent_client_protocol::Result<acp::InitializeResponse> {
     let initialize = acp::InitializeRequest::new(ProtocolVersion::V1)
         .client_capabilities(
             acp::ClientCapabilities::new()
@@ -794,7 +855,18 @@ pub(crate) async fn start_session(
                 .terminal(false),
         )
         .client_info(acp::Implementation::new("rcs", env!("CARGO_PKG_VERSION")));
-    let response = connection.send_request(initialize).block_task().await?;
+    connection.send_request(initialize).block_task().await
+}
+
+pub(crate) async fn start_session(
+    connection: &v1::ConnectionTo<Agent>,
+    cwd: &Path,
+    resume: Option<String>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    events: &mpsc::UnboundedSender<AgentEvent>,
+) -> agent_client_protocol::Result<acp::SessionId> {
+    let response = initialize(connection).await?;
     let requested = [(SettingKind::Model, model), (SettingKind::Effort, effort)];
     if let Some(session_id) = resume
         && response.agent_capabilities.load_session
@@ -984,11 +1056,11 @@ fn write_text_file(request: &acp::WriteTextFileRequest) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use futures::FutureExt as _;
-    use futures::future::{Either, LocalBoxFuture, select};
+    use futures::future::{LocalBoxFuture, select};
 
     use super::*;
     use crate::agents::queue::SlotQueue;
@@ -1751,6 +1823,53 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_of_an_agent_that_never_answers_ends_at_the_deadline() {
+        let silent = Agent.v1().on_receive_request(
+            async move |request: acp::InitializeRequest, responder, _connection| {
+                futures::future::pending::<()>().await;
+                responder.respond(acp::InitializeResponse::new(request.protocol_version))
+            },
+            agent_client_protocol::on_receive_request!(),
+        );
+
+        let probed = futures::executor::block_on(probe_over(
+            silent,
+            Path::new("/repo"),
+            futures::future::ready(()),
+        ));
+
+        assert!(probed.is_none());
+    }
+
+    #[test]
+    fn a_probe_reports_the_lists_and_defaults_of_a_new_session() {
+        let (agent, mut reports) = fake_agent(Load::Works);
+
+        let settings = futures::executor::block_on(probe_over(
+            agent,
+            Path::new("/repo"),
+            futures::future::pending(),
+        ))
+        .unwrap()
+        .unwrap();
+
+        let mut record = new_record();
+        record.settings = settings;
+        assert_eq!(
+            shown(&record, SettingKind::Model),
+            (
+                "default".to_string(),
+                strings(&["default", "opus", "sonnet[1m]", "claude-fable-5"])
+            )
+        );
+        assert_eq!(
+            shown(&record, SettingKind::Effort),
+            ("high".to_string(), strings(&["low", "high"]))
+        );
+        assert!(configs_sent(&mut reports).is_empty());
+    }
+
+    #[test]
     fn a_loaded_session_reports_the_lists_after_the_requested_model() {
         let (thread, _dir, _reports) = started_thread(Some("saved"), Some("opus"), None);
 
@@ -1860,6 +1979,41 @@ mod tests {
             ]
         );
         assert_eq!(thread.record.settings[&SettingKind::Effort].current, "max");
+    }
+
+    pub(crate) fn go_live_with_fake_agent(
+        thread: &gpui_kit::Entity<AgentThread>,
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (agent, _reports) = fake_agent(Load::Unsupported);
+        let (events, mut incoming) = mpsc::unbounded();
+        let (connected_tx, connected_rx) = oneshot::channel();
+        cx.foreground_executor()
+            .spawn(run_client(agent, Vec::new(), events.clone(), connected_tx))
+            .detach();
+        let thread = thread.downgrade();
+        cx.spawn(async move |mut cx| {
+            let connection = connected_rx.await.unwrap();
+            let session_id =
+                start_session(&connection, Path::new("/repo"), None, None, None, &events)
+                    .await
+                    .unwrap();
+            thread
+                .update(&mut cx, |thread, cx| {
+                    while let Ok(event) = incoming.try_recv() {
+                        thread.handle_event(event, cx);
+                    }
+                    thread.live = Some(Live {
+                        connection,
+                        session_id,
+                        process: GroupProcess::spawn(std::process::Command::new("cat")).unwrap(),
+                        _io: Task::ready(()),
+                    });
+                    thread.changed(cx);
+                })
+                .unwrap();
+        })
+        .detach();
     }
 
     fn with_live<T: 'static>(
