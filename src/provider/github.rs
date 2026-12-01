@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::provider::{
     BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
-    MrList, MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
+    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
     ReviewVerdict, cli, days_ago, normalize_color, origin, owned, parse_remote,
 };
 
@@ -60,6 +60,7 @@ const GHOST: &str = "ghost";
 const MERGED_LIMIT: u64 = 50;
 const BRANCH_SEARCH_LIMIT: u64 = 20;
 const OPEN_LIMIT: u64 = 100;
+const OPEN_FILTER: &str = "is:open";
 
 pub struct GitHub {
     pub repo: PathBuf,
@@ -713,12 +714,8 @@ impl Provider for GitHub {
         Ok(())
     }
 
-    fn merge_requests(&self, list: MrList) -> Result<Vec<MergeRequest>> {
-        let filter = match list {
-            MrList::ReviewRequested => "is:open review-requested:@me",
-            MrList::Mine => "is:open author:@me",
-        };
-        self.search(filter, OPEN_LIMIT)
+    fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
+        self.search(OPEN_FILTER, OPEN_LIMIT)
     }
 
     fn recently_merged(&self) -> Result<Vec<MergeRequest>> {
@@ -1093,6 +1090,14 @@ mod tests {
         assert_eq!(
             search_query("acme/shop", "is:open author:@me"),
             "repo:acme/shop is:pr is:open author:@me"
+        );
+    }
+
+    #[test]
+    fn the_open_search_lists_every_open_pull_request_of_the_repo() {
+        assert_eq!(
+            search_query("acme/shop", OPEN_FILTER),
+            "repo:acme/shop is:pr is:open"
         );
     }
 

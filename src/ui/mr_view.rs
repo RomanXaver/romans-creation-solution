@@ -15,10 +15,12 @@ use gpui_kit::{
 };
 
 use crate::paths;
-use crate::provider::{self, DiffSide, MergeRequest, MrList, Pipeline, ReviewThread, cache};
+use crate::provider::{self, DiffSide, MergeRequest, Pipeline, ReviewThread, cache};
 use crate::ui::diff_pane::{DiffNote, DiffPane};
 use crate::ui::{error_banner, show_error, task_view};
 
+const CACHE_KEY: &str = "merge-requests-open";
+const LIST_TITLE: &str = "Open";
 const LIST_WIDTH: f32 = 400.;
 const DESCRIPTION_HEIGHT: f32 = 200.;
 
@@ -38,8 +40,7 @@ pub enum MrEvent {
 pub struct MergeRequestsView {
     repo_path: PathBuf,
     repo: String,
-    review_requested: Vec<MergeRequest>,
-    mine: Vec<MergeRequest>,
+    open: Vec<MergeRequest>,
     selected: Option<u64>,
     loading: bool,
     fetched: bool,
@@ -50,20 +51,6 @@ pub struct MergeRequestsView {
     refresh_task: Task<()>,
     detail_task: Task<()>,
     address_task: Task<()>,
-}
-
-fn cache_key(list: MrList) -> &'static str {
-    match list {
-        MrList::ReviewRequested => "merge-requests-review-requested",
-        MrList::Mine => "merge-requests-mine",
-    }
-}
-
-fn list_title(list: MrList) -> &'static str {
-    match list {
-        MrList::ReviewRequested => "Review requested",
-        MrList::Mine => "Mine",
-    }
 }
 
 fn pipeline_label(pipeline: Pipeline) -> Option<&'static str> {
@@ -132,28 +119,22 @@ impl MergeRequestsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let dir = paths::provider_cache_dir(&repo);
-        let cached = cx.background_spawn(async move {
-            (
-                cache::load::<Vec<MergeRequest>>(&dir, cache_key(MrList::ReviewRequested)),
-                cache::load::<Vec<MergeRequest>>(&dir, cache_key(MrList::Mine)),
-            )
-        });
+        let cached =
+            cx.background_spawn(async move { cache::load::<Vec<MergeRequest>>(&dir, CACHE_KEY) });
         let cache_task = cx.spawn_in(window, async move |this, cx| {
-            let (review_requested, mine) = cached.await;
+            let open = cached.await;
             let _ = this.update(cx, |this, cx| {
                 if this.fetched {
                     return;
                 }
-                this.review_requested = review_requested.unwrap_or_default();
-                this.mine = mine.unwrap_or_default();
+                this.open = open.unwrap_or_default();
                 cx.notify();
             });
         });
         let mut view = Self {
             repo_path,
             repo,
-            review_requested: Vec::new(),
-            mine: Vec::new(),
+            open: Vec::new(),
             selected: None,
             loading: false,
             fetched: false,
@@ -176,27 +157,20 @@ impl MergeRequestsView {
         let dir = paths::provider_cache_dir(&self.repo);
         let fetch = cx.background_spawn(async move {
             let provider = provider::for_repo(&repo)?;
-            let review_requested = provider.merge_requests(MrList::ReviewRequested)?;
-            let mine = provider.merge_requests(MrList::Mine)?;
+            let open = provider.merge_requests()?;
             let merged = provider.recently_merged()?;
-            for (list, items) in [
-                (MrList::ReviewRequested, &review_requested),
-                (MrList::Mine, &mine),
-            ] {
-                if let Err(err) = cache::save(&dir, cache_key(list), items) {
-                    log::warn!("could not cache merge requests: {err:#}");
-                }
+            if let Err(err) = cache::save(&dir, CACHE_KEY, &open) {
+                log::warn!("could not cache merge requests: {err:#}");
             }
-            anyhow::Ok((review_requested, mine, merged))
+            anyhow::Ok((open, merged))
         });
         self.refresh_task = cx.spawn_in(window, async move |this, cx| {
             let result = fetch.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.loading = false;
                 match result {
-                    Ok((review_requested, mine, merged)) => {
-                        let open = mine.clone();
-                        this.install(review_requested, mine, cx);
+                    Ok((open, merged)) => {
+                        this.install(open.clone(), cx);
                         cx.emit(MrEvent::Merged { merged, open });
                     }
                     Err(err) => show_error(
@@ -211,16 +185,10 @@ impl MergeRequestsView {
         });
     }
 
-    fn install(
-        &mut self,
-        review_requested: Vec<MergeRequest>,
-        mine: Vec<MergeRequest>,
-        cx: &mut Context<Self>,
-    ) {
+    fn install(&mut self, open: Vec<MergeRequest>, cx: &mut Context<Self>) {
         self.fetched = true;
         self.error = None;
-        self.review_requested = review_requested;
-        self.mine = mine;
+        self.open = open;
         if self.selected_mr().is_none() {
             self.selected = None;
             self.detail_task = Task::ready(());
@@ -229,10 +197,7 @@ impl MergeRequestsView {
     }
 
     fn find(&self, number: u64) -> Option<&MergeRequest> {
-        self.review_requested
-            .iter()
-            .chain(&self.mine)
-            .find(|mr| mr.number == number)
+        self.open.iter().find(|mr| mr.number == number)
     }
 
     fn selected_mr(&self) -> Option<&MergeRequest> {
@@ -275,7 +240,7 @@ impl MergeRequestsView {
     }
 
     fn address_comments(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mr) = self.mine.iter().find(|mr| mr.number == number).cloned() else {
+        let Some(mr) = self.find(number).cloned() else {
             return;
         };
         let repo = self.repo_path.clone();
@@ -311,17 +276,10 @@ impl MergeRequestsView {
         });
     }
 
-    fn render_row(
-        &self,
-        list: MrList,
-        ix: usize,
-        mr: &MergeRequest,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_row(&self, ix: usize, mr: &MergeRequest, cx: &Context<Self>) -> AnyElement {
         let number = mr.number;
-        let can_address = list == MrList::Mine && mr.unresolved_threads > 0;
-        let can_review = list == MrList::ReviewRequested;
-        ListItem::new((list_title(list), ix))
+        let can_address = mr.unresolved_threads > 0;
+        ListItem::new((LIST_TITLE, ix))
             .px_3()
             .py_1()
             .selected(self.selected == Some(number))
@@ -366,23 +324,18 @@ impl MergeRequestsView {
                             ),
                         )
                     })
-                    .when(can_review, |this| {
-                        this.child(h_flex().child(self.review_button(("review", number), mr, cx)))
-                    }),
+                    .child(h_flex().child(self.review_button(("review", number), mr, cx))),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.select(number, window, cx)))
             .into_any_element()
     }
 
-    fn render_list(&self, list: MrList, cx: &Context<Self>) -> AnyElement {
-        let items = match list {
-            MrList::ReviewRequested => &self.review_requested,
-            MrList::Mine => &self.mine,
-        };
-        let rows = items
+    fn render_list(&self, cx: &Context<Self>) -> AnyElement {
+        let rows = self
+            .open
             .iter()
             .enumerate()
-            .map(|(ix, mr)| self.render_row(list, ix, mr, cx))
+            .map(|(ix, mr)| self.render_row(ix, mr, cx))
             .collect::<Vec<_>>();
         v_flex()
             .flex_1()
@@ -398,21 +351,17 @@ impl MergeRequestsView {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .text_sm()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(list_title(list)),
-                    )
+                    .child(div().font_weight(FontWeight::MEDIUM).child(LIST_TITLE))
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(items.len().to_string()),
+                            .child(self.open.len().to_string()),
                     ),
             )
             .child(
                 div()
-                    .id(list_title(list))
+                    .id(LIST_TITLE)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -439,10 +388,6 @@ impl MergeRequestsView {
         let Some(mr) = self.selected_mr() else {
             return task_view::placeholder("Select a merge request", cx);
         };
-        let review_requested = self
-            .review_requested
-            .iter()
-            .any(|requested| requested.number == mr.number);
         let header = v_flex()
             .flex_none()
             .p_3()
@@ -463,9 +408,7 @@ impl MergeRequestsView {
                             .truncate()
                             .child(mr.title.clone()),
                     )
-                    .when(review_requested, |this| {
-                        this.child(self.review_button("review-selected", mr, cx))
-                    }),
+                    .child(self.review_button("review-selected", mr, cx)),
             )
             .child(
                 div()
@@ -546,8 +489,7 @@ impl Render for MergeRequestsView {
                             .h_full()
                             .border_r_1()
                             .border_color(cx.theme().border)
-                            .child(self.render_list(MrList::ReviewRequested, cx))
-                            .child(self.render_list(MrList::Mine, cx)),
+                            .child(self.render_list(cx)),
                     )
                     .child(
                         div()

@@ -135,12 +135,6 @@ pub struct MergeRequest {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum MrList {
-    ReviewRequested,
-    Mine,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffSide {
     Old,
@@ -195,7 +189,7 @@ pub trait Provider: Send + Sync {
     fn assign_to_me(&self, id: u64) -> Result<()>;
     fn board_setup(&self) -> Result<BoardSetup>;
     fn create_board_labels(&self) -> Result<()>;
-    fn merge_requests(&self, list: MrList) -> Result<Vec<MergeRequest>>;
+    fn merge_requests(&self) -> Result<Vec<MergeRequest>>;
     fn recently_merged(&self) -> Result<Vec<MergeRequest>>;
     fn merge_request_for_branch(&self, branch: &str) -> Result<Option<MergeRequest>>;
     fn diff(&self, number: u64) -> Result<String>;
