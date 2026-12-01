@@ -1,14 +1,17 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription};
 
 use super::config::{AgentConfig, default_agents, load_agents};
-use super::connection::{AgentThread, AgentThreadEvent};
+use super::connection::{AgentThread, AgentThreadEvent, probe_settings};
 use super::defaults::{Defaults, load_defaults, save_defaults};
 use super::queue::SlotQueue;
 use super::store::{delete_thread, load_threads};
-use super::thread::{SettingKind, ThreadId, ThreadOptions, ThreadRecord, ThreadStatus};
+use super::thread::{
+    SessionSetting, SettingKind, ThreadId, ThreadOptions, ThreadRecord, ThreadStatus,
+};
 use crate::env::task_env;
 use crate::model::{Task, TaskId};
 use crate::paths;
@@ -51,13 +54,44 @@ pub struct AgentHub {
     defaults: Defaults,
     defaults_file: PathBuf,
     defaults_write: gpui_kit::Task<()>,
+    probes: HashMap<String, gpui_kit::Task<()>>,
 }
 
 impl EventEmitter<AgentHubEvent> for AgentHub {}
 
+pub struct HubPaths {
+    pub agents_file: PathBuf,
+    pub threads_dir: PathBuf,
+    pub claude_projects_dir: PathBuf,
+    pub usage_file: PathBuf,
+    pub defaults_file: PathBuf,
+}
+
+impl HubPaths {
+    fn real() -> Self {
+        Self {
+            agents_file: paths::agents_file(),
+            threads_dir: paths::threads_dir(),
+            claude_projects_dir: paths::claude_projects_dir(),
+            usage_file: paths::usage_file(),
+            defaults_file: paths::defaults_file(),
+        }
+    }
+}
+
 impl AgentHub {
     pub fn new(_cx: &mut Context<Self>) -> Self {
-        let agents_file = paths::agents_file();
+        Self::with_paths(HubPaths::real())
+    }
+
+    pub fn with_paths(paths: HubPaths) -> Self {
+        let HubPaths {
+            agents_file,
+            threads_dir,
+            claude_projects_dir,
+            usage_file,
+            defaults_file,
+        } = paths;
         let (agents, config_error) = match load_agents(&agents_file) {
             Ok(agents) => (agents, None),
             Err(error) => (
@@ -67,14 +101,11 @@ impl AgentHub {
                 )),
             ),
         };
-        let threads_dir = paths::threads_dir();
         let mut detached = load_threads(&threads_dir).unwrap_or_else(|error| {
             log::error!("could not load saved threads: {error:#}");
             Vec::new()
         });
         detached.sort_by_key(|record| record.created_at);
-        let usage_file = paths::usage_file();
-        let defaults_file = paths::defaults_file();
         Self {
             agents,
             config_error,
@@ -82,13 +113,14 @@ impl AgentHub {
             detached,
             queue: SlotQueue::default(),
             threads_dir,
-            claude_projects_dir: paths::claude_projects_dir(),
+            claude_projects_dir,
             limits: load_limits(&usage_file),
             usage_file,
             usage_write: gpui_kit::Task::ready(()),
             defaults: load_defaults(&defaults_file),
             defaults_file,
             defaults_write: gpui_kit::Task::ready(()),
+            probes: HashMap::new(),
         }
     }
 
@@ -237,6 +269,7 @@ impl AgentHub {
     }
 
     pub fn stop_all(&mut self, cx: &mut Context<Self>) {
+        self.probes.clear();
         for entry in &self.threads {
             entry.thread.update(cx, |thread, cx| thread.stop(cx));
         }
@@ -280,6 +313,7 @@ impl AgentHub {
         let thread = cx.new(|_| AgentThread::new(record, config, cwd, env, threads_dir));
         let subscription = cx.subscribe(&thread, |hub, thread, event, cx| match event {
             AgentThreadEvent::Changed => {
+                hub.remember_settings(thread, cx);
                 cx.emit(AgentHubEvent::Changed);
                 cx.notify();
             }
@@ -326,8 +360,80 @@ impl AgentHub {
         value: String,
         cx: &mut Context<Self>,
     ) {
-        self.defaults
-            .record(&thread.read(cx).record().agent, kind, value);
+        let agent = thread.read(cx).record().agent.clone();
+        self.record_default(&agent, kind, value, cx);
+    }
+
+    pub fn record_default(
+        &mut self,
+        agent: &str,
+        kind: SettingKind,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.defaults.record(agent, kind, value);
+        self.save_defaults(cx);
+        cx.emit(AgentHubEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn offered(&self, agent: &str) -> BTreeMap<SettingKind, SessionSetting> {
+        self.defaults.offered(agent)
+    }
+
+    pub fn probe_settings(
+        &mut self,
+        agent: &str,
+        repo_path: &Path,
+        repo: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !needs_probe(&self.defaults, &self.probes, agent) {
+            return;
+        }
+        let Some(config) = self.config(agent).cloned() else {
+            return;
+        };
+        let (agent, cwd, env) = (agent.to_string(), repo_path.to_path_buf(), task_env(repo));
+        let probe = cx.spawn({
+            let agent = agent.clone();
+            async move |hub, cx| {
+                let probed = probe_settings(&config, &cwd, &env, cx).await;
+                let _ = hub.update(cx, |hub, cx| hub.probe_ended(&agent, probed, cx));
+            }
+        });
+        self.probes.insert(agent, probe);
+    }
+
+    fn probe_ended(
+        &mut self,
+        agent: &str,
+        probed: Result<BTreeMap<SettingKind, SessionSetting>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = match probed {
+            Ok(settings) => settings,
+            Err(error) => {
+                log::warn!("could not read the model list of {agent}: {error}");
+                return;
+            }
+        };
+        if !self.defaults.remember_settings(agent, &settings) {
+            return;
+        }
+        self.save_defaults(cx);
+        cx.emit(AgentHubEvent::Changed);
+        cx.notify();
+    }
+
+    fn remember_settings(&mut self, thread: Entity<AgentThread>, cx: &mut Context<Self>) {
+        let thread = thread.read(cx);
+        if remember_live_settings(&mut self.defaults, thread.record(), thread.is_live()) {
+            self.save_defaults(cx);
+        }
+    }
+
+    fn save_defaults(&mut self, cx: &mut Context<Self>) {
         let defaults = self.defaults.clone();
         let defaults_file = self.defaults_file.clone();
         queue_save(
@@ -357,6 +463,18 @@ fn queue_save(
             log::error!("{error:#}");
         }
     });
+}
+
+fn needs_probe(
+    defaults: &Defaults,
+    probes: &HashMap<String, gpui_kit::Task<()>>,
+    agent: &str,
+) -> bool {
+    !probes.contains_key(agent) && defaults.offered(agent).is_empty()
+}
+
+fn remember_live_settings(defaults: &mut Defaults, record: &ThreadRecord, live: bool) -> bool {
+    live && defaults.remember_settings(&record.agent, &record.settings)
 }
 
 fn new_record(
@@ -444,10 +562,17 @@ pub fn status_of<'a>(
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use agent_client_protocol::v1::schema as acp;
+    use gpui_kit::TestAppContext;
 
     use super::*;
+    use crate::agents::connection::tests::go_live_with_fake_agent;
     use crate::agents::store::save_thread;
+    use crate::agents::thread::SettingChoice;
+    use crate::model::Workspace;
 
     #[test]
     fn a_turn_ends_only_when_working_changes_to_something_else() {
@@ -706,5 +831,117 @@ mod tests {
 
         assert_eq!(record.requested_model.as_deref(), Some("sonnet"));
         assert_eq!(record.requested_effort.as_deref(), Some("high"));
+    }
+
+    fn models() -> BTreeMap<SettingKind, SessionSetting> {
+        BTreeMap::from([(
+            SettingKind::Model,
+            SessionSetting {
+                config_id: "model".to_string(),
+                current: "default".to_string(),
+                choices: vec![SettingChoice {
+                    value: "default".to_string(),
+                    name: "Default".to_string(),
+                }],
+            },
+        )])
+    }
+
+    #[test]
+    fn the_reported_list_of_a_live_thread_is_remembered() {
+        let mut defaults = Defaults::default();
+        let mut record = record_for(TaskId::new());
+        record.settings = models();
+
+        assert!(remember_live_settings(&mut defaults, &record, true));
+        assert_eq!(defaults.offered("claude"), models());
+    }
+
+    #[test]
+    fn a_thread_restored_from_disk_that_is_not_live_is_not_remembered() {
+        let mut defaults = Defaults::default();
+        let mut record = record_for(TaskId::new());
+        record.settings = models();
+
+        assert!(!remember_live_settings(&mut defaults, &record, false));
+        assert!(defaults.offered("claude").is_empty());
+    }
+
+    #[test]
+    fn an_agent_without_a_remembered_list_is_probed_once() {
+        let mut defaults = Defaults::default();
+        let mut probes = HashMap::new();
+
+        assert!(needs_probe(&defaults, &probes, "claude"));
+        probes.insert("claude".to_string(), gpui_kit::Task::ready(()));
+        assert!(!needs_probe(&defaults, &probes, "claude"));
+        assert!(needs_probe(&defaults, &probes, "codex"));
+
+        defaults.remember_settings("codex", &models());
+        assert!(!needs_probe(&defaults, &probes, "codex"));
+    }
+
+    fn hub_in(dir: &Path) -> HubPaths {
+        HubPaths {
+            agents_file: dir.join("agents.toml"),
+            threads_dir: dir.join("threads"),
+            claude_projects_dir: dir.join("projects"),
+            usage_file: dir.join("usage.json"),
+            defaults_file: dir.join("defaults.json"),
+        }
+    }
+
+    fn hub_events(
+        hub: &Entity<AgentHub>,
+        cx: &mut TestAppContext,
+    ) -> Rc<RefCell<Vec<AgentHubEvent>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(hub, move |_, event, _| seen.borrow_mut().push(*event))
+                .detach()
+        });
+        events
+    }
+
+    #[gpui_kit::test]
+    fn a_pick_made_before_the_first_message_is_saved_announced_and_requested(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = hub_in(dir.path());
+        let defaults_file = paths.defaults_file.clone();
+        let hub = cx.new(|_| AgentHub::with_paths(paths));
+        let events = hub_events(&hub, cx);
+
+        hub.update(cx, |hub, cx| {
+            hub.record_default("claude", SettingKind::Model, "sonnet".to_string(), cx)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(*events.borrow(), vec![AgentHubEvent::Changed]);
+        let saved = load_defaults(&defaults_file).resolve("claude", ThreadOptions::default());
+        assert_eq!(saved.model.as_deref(), Some("sonnet"));
+        let task = Workspace::new(dir.path().to_path_buf(), "repo".to_string()).tasks[0].clone();
+        let thread = hub.update(cx, |hub, cx| hub.new_thread(&task, "repo", "claude", cx));
+        let requested = thread.read_with(cx, |thread, _| thread.record().requested_model.clone());
+        assert_eq!(requested.as_deref(), Some("sonnet"));
+    }
+
+    #[gpui_kit::test]
+    fn a_live_thread_s_reported_lists_are_remembered_and_saved(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = hub_in(dir.path());
+        let defaults_file = paths.defaults_file.clone();
+        let hub = cx.new(|_| AgentHub::with_paths(paths));
+        let task = Workspace::new(dir.path().to_path_buf(), "repo".to_string()).tasks[0].clone();
+        let thread = hub.update(cx, |hub, cx| hub.new_thread(&task, "repo", "claude", cx));
+
+        go_live_with_fake_agent(&thread, cx);
+        cx.run_until_parked();
+
+        let offered = hub.read_with(cx, |hub, _| hub.offered("claude"));
+        assert_eq!(offered[&SettingKind::Model].current, "default");
+        assert_eq!(load_defaults(&defaults_file).offered("claude"), offered);
     }
 }

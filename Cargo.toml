@@ -34,4 +34,7 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+gpui-kit = { git = "https://github.com/longbridge/gpui-component", rev = "8bf19770d5adcb804061a920e523416caff2ce7a", features = [
+    "test-support",
+] }
 tempfile = "3"

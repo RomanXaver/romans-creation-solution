@@ -71,13 +71,13 @@ pub enum SettingKind {
     Effort,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SettingChoice {
     pub value: String,
     pub name: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SessionSetting {
     pub config_id: String,
     pub current: String,
@@ -91,6 +91,24 @@ impl SessionSetting {
             .find(|choice| choice.value == self.current)
             .map_or(&self.current, |choice| &choice.name)
     }
+}
+
+pub fn with_picks(
+    settings: BTreeMap<SettingKind, SessionSetting>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> BTreeMap<SettingKind, SessionSetting> {
+    settings
+        .into_iter()
+        .map(|(kind, setting)| {
+            let pick = match kind {
+                SettingKind::Model => model,
+                SettingKind::Effort => effort,
+            };
+            let current = pick.map_or(setting.current, ToString::to_string);
+            (kind, SessionSetting { current, ..setting })
+        })
+        .collect()
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
