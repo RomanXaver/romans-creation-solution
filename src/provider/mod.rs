@@ -27,41 +27,52 @@ pub enum ProviderKind {
     Azure,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Column {
-    Todo,
+pub(crate) const OPEN_COLUMN: &str = "Open";
+pub(crate) const CLOSED_COLUMN: &str = "Closed";
+pub(crate) const NO_STATUS_COLUMN: &str = "No status";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardMove {
     InProgress,
     ReadyToReview,
-    InReview,
-    OnHold,
-    Done,
 }
 
-impl Column {
-    pub const ALL: [Column; 6] = [
-        Column::Todo,
-        Column::InProgress,
-        Column::ReadyToReview,
-        Column::InReview,
-        Column::OnHold,
-        Column::Done,
-    ];
-
+impl BoardMove {
     pub fn title(&self) -> &'static str {
         match self {
-            Column::Todo => "todo",
-            Column::InProgress => "in progress",
-            Column::ReadyToReview => "ready to review",
-            Column::InReview => "in review",
-            Column::OnHold => "on hold",
-            Column::Done => "done",
+            BoardMove::InProgress => "in progress",
+            BoardMove::ReadyToReview => "ready to review",
         }
     }
+}
 
-    pub(crate) fn from_title(title: &str) -> Option<Column> {
-        Column::ALL
-            .into_iter()
-            .find(|column| column.title().eq_ignore_ascii_case(title.trim()))
+fn column_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub fn matching_column(columns: &[String], wanted: BoardMove) -> Option<&str> {
+    let keyed: Vec<(String, &str)> = columns
+        .iter()
+        .map(|column| (column_key(column), column.as_str()))
+        .collect();
+    let find = |rule: &dyn Fn(&str) -> bool| {
+        keyed
+            .iter()
+            .find(|(key, _)| rule(key))
+            .map(|(_, column)| *column)
+    };
+    match wanted {
+        BoardMove::InProgress => find(&|key| key == "inprogress")
+            .or_else(|| find(&|key| key.contains("progress")))
+            .or_else(|| find(&|key| key == "doing"))
+            .or_else(|| find(&|key| key == "active")),
+        BoardMove::ReadyToReview => find(&|key| key == "readytoreview")
+            .or_else(|| find(&|key| key.contains("ready") && key.contains("review")))
+            .or_else(|| find(&|key| key.contains("review")))
+            .or_else(|| find(&|key| key == "resolved")),
     }
 }
 
@@ -78,21 +89,21 @@ pub struct Label {
     pub color: Option<String>,
 }
 
-impl Label {
-    pub fn is_workflow(&self) -> bool {
-        self.name.starts_with(GITLAB_WORKFLOW_SCOPE)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Issue {
     pub id: u64,
     pub title: String,
     pub body: String,
-    pub column: Column,
+    pub column: String,
     pub assignees: Vec<String>,
     pub labels: Vec<Label>,
     pub url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Board {
+    pub columns: Vec<String>,
+    pub issues: Vec<Issue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -174,21 +185,13 @@ pub enum ReviewOutcome {
     PostedVerdictFailed(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BoardSetup {
-    Ready,
-    MissingLabels(Vec<Column>),
-}
-
 pub trait Provider: Send + Sync {
     fn kind(&self) -> ProviderKind;
-    fn issues(&self) -> Result<Vec<Issue>>;
+    fn board(&self) -> Result<Board>;
     fn issue(&self, id: u64) -> Result<IssueDetail>;
     fn create_issue(&self, title: &str, body: &str) -> Result<Issue>;
-    fn move_issue(&self, id: u64, column: Column) -> Result<()>;
+    fn move_issue(&self, id: u64, to: BoardMove) -> Result<()>;
     fn assign_to_me(&self, id: u64) -> Result<()>;
-    fn board_setup(&self) -> Result<BoardSetup>;
-    fn create_board_labels(&self) -> Result<()>;
     fn merge_requests(&self) -> Result<Vec<MergeRequest>>;
     fn recently_merged(&self) -> Result<Vec<MergeRequest>>;
     fn merge_request_for_branch(&self, branch: &str) -> Result<Option<MergeRequest>>;
@@ -205,7 +208,6 @@ pub trait Provider: Send + Sync {
 }
 
 pub(crate) const RECENT_DAYS: u64 = 14;
-const GITLAB_WORKFLOW_SCOPE: &str = "workflow::";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Remote {
@@ -319,21 +321,6 @@ pub fn fill_label_colors(labels: Vec<Label>, known: &[Label]) -> Vec<Label> {
             Label { color, ..label }
         })
         .collect()
-}
-
-pub fn column_from_gitlab_labels(labels: &[Label], closed: bool) -> Column {
-    if closed {
-        return Column::Done;
-    }
-    labels
-        .iter()
-        .filter_map(|label| label.name.strip_prefix(GITLAB_WORKFLOW_SCOPE))
-        .find_map(Column::from_title)
-        .unwrap_or(Column::Todo)
-}
-
-pub(crate) fn gitlab_workflow_label(column: Column) -> String {
-    format!("{GITLAB_WORKFLOW_SCOPE}{}", column.title())
 }
 
 pub fn task_prompt_for_threads(mr: &MergeRequest, threads: &[ReviewThread]) -> String {
@@ -512,28 +499,82 @@ mod tests {
     }
 
     #[test]
-    fn only_workflow_scoped_labels_count_as_workflow() {
-        let workflow: Vec<bool> = named(&["workflow::todo", "web", "Workflow", "workflow:x"])
-            .iter()
-            .map(Label::is_workflow)
-            .collect();
-        assert_eq!(workflow, [true, false, false, false]);
+    fn in_progress_matches_a_column_named_in_progress_in_any_spelling() {
+        for name in ["In Progress", "in-progress"] {
+            let columns = labels(&["Todo", name, "Done"]);
+            assert_eq!(
+                matching_column(&columns, BoardMove::InProgress),
+                Some(name),
+                "{name}"
+            );
+        }
     }
 
     #[test]
-    fn column_titles_follow_board_order() {
-        let titles: Vec<_> = Column::ALL.iter().map(Column::title).collect();
+    fn ready_to_review_matches_a_ready_for_review_column() {
+        let columns = labels(&["Todo", "Ready for review", "Done"]);
         assert_eq!(
-            titles,
-            [
-                "todo",
-                "in progress",
-                "ready to review",
-                "in review",
-                "on hold",
-                "done"
-            ]
+            matching_column(&columns, BoardMove::ReadyToReview),
+            Some("Ready for review")
         );
+    }
+
+    #[test]
+    fn ready_to_review_prefers_ready_for_review_over_in_review() {
+        let columns = labels(&["Todo", "In review", "Ready for review", "Done"]);
+        assert_eq!(
+            matching_column(&columns, BoardMove::ReadyToReview),
+            Some("Ready for review")
+        );
+    }
+
+    #[test]
+    fn a_board_without_a_fitting_column_has_no_match() {
+        let columns = labels(&["Open", "Blocked", "Closed"]);
+        assert_eq!(matching_column(&columns, BoardMove::InProgress), None);
+        assert_eq!(matching_column(&columns, BoardMove::ReadyToReview), None);
+    }
+
+    #[test]
+    fn in_progress_falls_back_to_a_doing_or_active_column() {
+        for name in ["Doing", "Active"] {
+            let columns = labels(&["New", name, "Done"]);
+            assert_eq!(
+                matching_column(&columns, BoardMove::InProgress),
+                Some(name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_progress_matches_a_column_that_contains_progress() {
+        let columns = labels(&["Todo", "In progress (WIP)", "Done"]);
+        assert_eq!(
+            matching_column(&columns, BoardMove::InProgress),
+            Some("In progress (WIP)")
+        );
+    }
+
+    #[test]
+    fn in_progress_prefers_an_exact_in_progress_column_over_an_earlier_one_containing_progress() {
+        let columns = labels(&["Progress report", "In Progress", "Done"]);
+        assert_eq!(
+            matching_column(&columns, BoardMove::InProgress),
+            Some("In Progress")
+        );
+    }
+
+    #[test]
+    fn ready_to_review_falls_back_to_a_review_or_resolved_column() {
+        for name in ["Review", "Resolved"] {
+            let columns = labels(&["New", "Active", name, "Closed"]);
+            assert_eq!(
+                matching_column(&columns, BoardMove::ReadyToReview),
+                Some(name),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -697,26 +738,6 @@ mod tests {
             verdict_outcome(true, Ok(())).unwrap(),
             ReviewOutcome::Posted
         );
-    }
-
-    #[test]
-    fn a_workflow_label_picks_the_gitlab_column() {
-        let column = column_from_gitlab_labels(&named(&["Bug", "workflow::in review"]), false);
-        assert_eq!(column, Column::InReview);
-    }
-
-    #[test]
-    fn an_open_gitlab_issue_without_workflow_label_is_todo() {
-        assert_eq!(
-            column_from_gitlab_labels(&named(&["Bug"]), false),
-            Column::Todo
-        );
-    }
-
-    #[test]
-    fn a_closed_gitlab_issue_is_done_whatever_its_label() {
-        let column = column_from_gitlab_labels(&named(&["workflow::in progress"]), true);
-        assert_eq!(column, Column::Done);
     }
 
     #[test]

@@ -4,7 +4,24 @@
       "projectsV2": {
         "nodes": [
           {
-            "id": "PVT_project1"
+            "id": "PVT_project1",
+            "field": {
+              "id": "PVTSSF_status1",
+              "options": [
+                {
+                  "id": "opt_todo",
+                  "name": "Todo"
+                },
+                {
+                  "id": "opt_progress",
+                  "name": "In Progress"
+                },
+                {
+                  "id": "opt_done",
+                  "name": "Done"
+                }
+              ]
+            }
           }
         ]
       },
@@ -188,7 +205,16 @@
               "nodes": []
             },
             "projectItems": {
-              "nodes": []
+              "nodes": [
+                {
+                  "project": {
+                    "id": "PVT_project1"
+                  },
+                  "fieldValueByName": {
+                    "name": "Done"
+                  }
+                }
+              ]
             }
           },
           {
@@ -210,7 +236,16 @@
               ]
             },
             "projectItems": {
-              "nodes": []
+              "nodes": [
+                {
+                  "project": {
+                    "id": "PVT_project1"
+                  },
+                  "fieldValueByName": {
+                    "name": "Backlog"
+                  }
+                }
+              ]
             }
           }
         ]

@@ -7,11 +7,24 @@ use serde_json::{Value, json};
 
 use crate::git::Repo;
 use crate::provider::{
-    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
+    Board, BoardMove, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
     MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
-    ReviewVerdict, cli, origin, owned, parse_remote, verdict_outcome,
+    ReviewVerdict, cli, matching_column, origin, owned, parse_remote, verdict_outcome,
 };
 use crate::worktree::check_branch_name;
+
+const OPEN_STATES: [&str; 9] = [
+    "New",
+    "To Do",
+    "Proposed",
+    "Approved",
+    "Committed",
+    "Active",
+    "Doing",
+    "In Progress",
+    "Resolved",
+];
+const CLOSED_STATES: [&str; 3] = ["Closed", "Done", "Completed"];
 
 const API_VERSION: &str = "7.1";
 const COMMENTS_API_VERSION: &str = "7.1-preview.4";
@@ -288,38 +301,36 @@ pub fn parse_azure_remote(url: &str) -> Result<AzureRepo> {
     })
 }
 
-fn column_for_state(state: &str) -> Option<Column> {
-    match state {
-        "Removed" => None,
-        "Active" | "Doing" | "Committed" => Some(Column::InProgress),
-        "Resolved" => Some(Column::ReadyToReview),
-        "Closed" | "Done" | "Completed" => Some(Column::Done),
-        _ => Some(Column::Todo),
+fn state_rank(state: &str) -> (usize, usize) {
+    if let Some(position) = OPEN_STATES.iter().position(|known| *known == state) {
+        return (0, position);
+    }
+    match CLOSED_STATES.iter().position(|known| *known == state) {
+        Some(position) => (2, position),
+        None => (1, 0),
     }
 }
 
-pub fn state_for_column(column: Column) -> Result<&'static str> {
-    match column {
-        Column::Todo => Ok("New"),
-        Column::InProgress => Ok("Active"),
-        Column::ReadyToReview => Ok("Resolved"),
-        Column::Done => Ok("Closed"),
-        Column::InReview | Column::OnHold => {
-            bail!(
-                "Azure Boards has no work item state for \"{}\".",
-                column.title()
-            )
+pub fn board_columns(issues: &[Issue]) -> Vec<String> {
+    let mut columns: Vec<String> = Vec::new();
+    for issue in issues {
+        if !columns.contains(&issue.column) {
+            columns.push(issue.column.clone());
         }
     }
+    columns.sort_by_key(|state| state_rank(state));
+    columns
 }
 
 fn to_issue(item: WorkItem, repo: &AzureRepo) -> Option<Issue> {
-    let column = column_for_state(&item.fields.state)?;
+    if item.fields.state == "Removed" {
+        return None;
+    }
     Some(Issue {
         id: item.id,
         title: item.fields.title,
         body: item.fields.description.unwrap_or_default(),
-        column,
+        column: item.fields.state,
         assignees: item
             .fields
             .assigned_to
@@ -527,9 +538,14 @@ pub fn create_issue_args(repo: &AzureRepo, title: &str, body: &str) -> Vec<Strin
     )
 }
 
-pub fn move_issue_args(repo: &AzureRepo, id: u64, column: Column) -> Result<Vec<String>> {
-    let state = state_for_column(column)?;
-    Ok(scoped(
+pub fn move_issue_args(
+    repo: &AzureRepo,
+    id: u64,
+    columns: &[String],
+    to: BoardMove,
+) -> Option<Vec<String>> {
+    let state = matching_column(columns, to)?;
+    Some(scoped(
         owned(&[
             "boards",
             "work-item",
@@ -706,10 +722,14 @@ impl Provider for Azure {
         ProviderKind::Azure
     }
 
-    fn issues(&self) -> Result<Vec<Issue>> {
+    fn board(&self) -> Result<Board> {
         let repo = self.remote()?;
         let args = scoped(owned(&["boards", "query", "--wiql", &wiql()]), &repo, true);
-        parse_work_items(&self.az(&args)?, &repo)
+        let issues = parse_work_items(&self.az(&args)?, &repo)?;
+        Ok(Board {
+            columns: board_columns(&issues),
+            issues,
+        })
     }
 
     fn issue(&self, id: u64) -> Result<IssueDetail> {
@@ -753,22 +773,22 @@ impl Provider for Azure {
         parse_work_item(&self.az(&create_issue_args(&repo, title, body))?, &repo)
     }
 
-    fn move_issue(&self, id: u64, column: Column) -> Result<()> {
+    fn move_issue(&self, id: u64, to: BoardMove) -> Result<()> {
         let repo = self.remote()?;
-        self.az(&move_issue_args(&repo, id, column)?).map(drop)
+        let board = self.board()?;
+        let Some(args) = move_issue_args(&repo, id, &board.columns, to) else {
+            log::info!(
+                "not moving work item #{id}: no board state fits {}",
+                to.title()
+            );
+            return Ok(());
+        };
+        self.az(&args).map(drop)
     }
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
         let repo = self.remote()?;
         self.az(&assign_args(&repo, id, &self.me()?)).map(drop)
-    }
-
-    fn board_setup(&self) -> Result<BoardSetup> {
-        Ok(BoardSetup::Ready)
-    }
-
-    fn create_board_labels(&self) -> Result<()> {
-        Ok(())
     }
 
     fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
@@ -903,20 +923,20 @@ mod tests {
     }
 
     #[test]
-    fn work_item_states_map_to_columns_and_removed_is_hidden() {
+    fn the_raw_work_item_state_is_the_column_and_removed_is_hidden() {
         let issues = parse_work_items(&fixture("work_items.json"), &repo()).unwrap();
 
         let columns: Vec<_> = issues
             .iter()
-            .map(|issue| (issue.id, issue.column))
+            .map(|issue| (issue.id, issue.column.as_str()))
             .collect();
         assert_eq!(
             columns,
             [
-                (12, Column::InProgress),
-                (13, Column::Todo),
-                (14, Column::ReadyToReview),
-                (15, Column::Done),
+                (12, "Active"),
+                (13, "New"),
+                (14, "Resolved"),
+                (15, "Closed"),
             ]
         );
         let labels: Vec<_> = issues[0]
@@ -933,19 +953,37 @@ mod tests {
         assert!(issues[1].labels.is_empty());
     }
 
-    #[test]
-    fn scrum_and_basic_states_map_to_columns() {
-        let cases = [
-            ("To Do", Some(Column::Todo)),
-            ("Approved", Some(Column::Todo)),
-            ("Doing", Some(Column::InProgress)),
-            ("Committed", Some(Column::InProgress)),
-            ("Done", Some(Column::Done)),
-            ("Completed", Some(Column::Done)),
-        ];
-        for (state, column) in cases {
-            assert_eq!(column_for_state(state), column, "{state}");
+    fn issue_in(column: &str) -> Issue {
+        Issue {
+            id: 1,
+            title: String::new(),
+            body: String::new(),
+            column: column.to_string(),
+            assignees: Vec::new(),
+            labels: Vec::new(),
+            url: String::new(),
         }
+    }
+
+    fn columns_of(states: &[&str]) -> Vec<String> {
+        let issues: Vec<_> = states.iter().map(|state| issue_in(state)).collect();
+        board_columns(&issues)
+    }
+
+    #[test]
+    fn columns_run_from_new_to_resolved_in_state_rank_order() {
+        assert_eq!(
+            columns_of(&["Resolved", "New", "Active", "New"]),
+            ["New", "Active", "Resolved"]
+        );
+    }
+
+    #[test]
+    fn unknown_states_sit_before_the_closed_group_in_first_seen_order() {
+        assert_eq!(
+            columns_of(&["Closed", "Review", "New", "Blocked", "Done"]),
+            ["New", "Review", "Blocked", "Closed", "Done"]
+        );
     }
 
     #[test]
@@ -1028,19 +1066,39 @@ mod tests {
         assert_eq!(threads[0].id, "7");
     }
 
-    #[test]
-    fn columns_map_to_work_item_states() {
-        assert_eq!(state_for_column(Column::Todo).unwrap(), "New");
-        assert_eq!(state_for_column(Column::InProgress).unwrap(), "Active");
-        assert_eq!(state_for_column(Column::ReadyToReview).unwrap(), "Resolved");
-        assert_eq!(state_for_column(Column::Done).unwrap(), "Closed");
-        assert!(state_for_column(Column::OnHold).is_err());
+    fn states(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
     }
 
     #[test]
-    fn moving_updates_the_work_item_state() {
+    fn a_board_without_a_fitting_state_gets_no_move() {
+        let columns = states(&["New", "Approved", "Committed", "Done"]);
+
         assert_eq!(
-            move_issue_args(&repo(), 12, Column::Done).unwrap(),
+            move_issue_args(&repo(), 12, &columns, BoardMove::InProgress),
+            None
+        );
+        assert_eq!(
+            move_issue_args(&repo(), 12, &columns, BoardMove::ReadyToReview),
+            None
+        );
+    }
+
+    #[test]
+    fn moving_in_progress_on_a_basic_board_sets_the_doing_state() {
+        let columns = states(&["To Do", "Doing", "Done"]);
+
+        let args = move_issue_args(&repo(), 12, &columns, BoardMove::InProgress).unwrap();
+
+        assert_eq!(args[5..7], ["--state", "Doing"]);
+    }
+
+    #[test]
+    fn moving_ready_to_review_on_an_agile_board_sets_the_resolved_state() {
+        let columns = states(&["New", "Active", "Resolved", "Closed"]);
+
+        assert_eq!(
+            move_issue_args(&repo(), 12, &columns, BoardMove::ReadyToReview).unwrap(),
             [
                 "boards",
                 "work-item",
@@ -1048,7 +1106,7 @@ mod tests {
                 "--id",
                 "12",
                 "--state",
-                "Closed",
+                "Resolved",
                 "--org",
                 "https://dev.azure.com/acme",
                 "--output",

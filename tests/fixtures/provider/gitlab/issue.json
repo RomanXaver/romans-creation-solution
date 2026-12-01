@@ -31,7 +31,7 @@
     },
     {
       "id": 106,
-      "name": "workflow::ready to review",
+      "name": "review",
       "color": "#428BCA",
       "description": null,
       "description_html": "",

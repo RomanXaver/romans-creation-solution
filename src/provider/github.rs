@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
-    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
-    ReviewVerdict, cli, days_ago, normalize_color, origin, owned, parse_remote,
+    Board, BoardMove, CLOSED_COLUMN, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label,
+    MergeRequest, MrState, NO_STATUS_COLUMN, OPEN_COLUMN, Pipeline, Provider, ProviderKind,
+    RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago, matching_column,
+    normalize_color, origin, owned, parse_remote,
 };
 
 const ISSUE_FRAGMENT: &str = r#"fragment issue on Issue { number title body url state closedAt
@@ -17,23 +18,25 @@ const ISSUE_FRAGMENT: &str = r#"fragment issue on Issue { number title body url 
   projectItems(first: 10) { nodes { project { id }
     fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } }"#;
 
+const PROJECT_FRAGMENT: &str = r#"fragment project on ProjectV2 { id
+  field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } } }"#;
+
 const ISSUES_QUERY: &str = r#"query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
-    projectsV2(first: 1) { nodes { id } }
+    projectsV2(first: 1) { nodes { ...project } }
     open: issues(first: 100, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ...issue } }
     closed: issues(first: 50, states: CLOSED, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { ...issue } } } }"#;
 
 const ISSUE_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
-    projectsV2(first: 1) { nodes { id } }
+    projectsV2(first: 1) { nodes { ...project } }
     issue(number: $number) { ...issue
       comments(first: 100) { nodes { author { login } body createdAt } }
       closedByPullRequestsReferences(first: 10) { nodes { number } } } } }"#;
 
 const MOVE_TARGET_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
-    projectsV2(first: 1) { nodes { id
-      field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } } } }
+    projectsV2(first: 1) { nodes { ...project } }
     issue(number: $number) { id projectItems(first: 20) { nodes { id project { id } } } } } }"#;
 
 const ADD_ITEM_MUTATION: &str = r#"mutation($project: ID!, $content: ID!) {
@@ -139,7 +142,7 @@ struct IssueNode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IssuesRepository {
-    projects_v2: Nodes<Id>,
+    projects_v2: Nodes<ProjectWithField>,
     open: Nodes<IssueNode>,
     closed: Nodes<IssueNode>,
 }
@@ -164,7 +167,7 @@ struct IssueDetailNode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IssueRepository {
-    projects_v2: Nodes<Id>,
+    projects_v2: Nodes<ProjectWithField>,
     issue: IssueDetailNode,
 }
 
@@ -337,25 +340,39 @@ fn login(author: Option<Login>) -> String {
     author.map_or_else(|| GHOST.to_string(), |author| author.login)
 }
 
-fn issue_column(issue: &IssueNode, project: Option<&str>) -> Column {
-    if issue.state == IssueState::Closed {
-        return Column::Done;
-    }
+fn status_names(project: &ProjectWithField) -> impl Iterator<Item = &str> {
     project
-        .and_then(|id| {
-            issue
-                .project_items
-                .nodes
-                .iter()
-                .find(|item| item.project.id == id)
-        })
-        .and_then(|item| item.field_value_by_name.as_ref()?.name.as_deref())
-        .and_then(Column::from_title)
-        .unwrap_or(Column::Todo)
+        .field
+        .iter()
+        .flat_map(|field| &field.options)
+        .map(|option| option.name.as_str())
 }
 
-fn to_issue(node: IssueNode, project: Option<&str>) -> Issue {
-    let column = issue_column(&node, project);
+fn issue_column<'a>(issue: &'a IssueNode, project: Option<&ProjectWithField>) -> &'a str {
+    let Some(project) = project else {
+        return match issue.state {
+            IssueState::Open => OPEN_COLUMN,
+            IssueState::Closed => CLOSED_COLUMN,
+        };
+    };
+    let status = issue
+        .project_items
+        .nodes
+        .iter()
+        .find(|item| item.project.id == project.id)
+        .and_then(|item| item.field_value_by_name.as_ref()?.name.as_deref())
+        .filter(|status| status_names(project).any(|name| name == *status));
+    if let Some(status) = status {
+        return status;
+    }
+    match issue.state {
+        IssueState::Open => NO_STATUS_COLUMN,
+        IssueState::Closed => CLOSED_COLUMN,
+    }
+}
+
+fn to_issue(node: IssueNode, project: Option<&ProjectWithField>) -> Issue {
+    let column = issue_column(&node, project).to_string();
     Issue {
         id: node.number,
         title: node.title,
@@ -383,31 +400,46 @@ fn to_comment(node: CommentNode) -> Comment {
     }
 }
 
-fn first_project(projects: &Nodes<Id>) -> Option<&str> {
-    projects.nodes.first().map(|project| project.id.as_str())
+fn board_columns(project: Option<&ProjectWithField>, issues: &[Issue]) -> Vec<String> {
+    let Some(project) = project else {
+        return vec![OPEN_COLUMN.to_string(), CLOSED_COLUMN.to_string()];
+    };
+    let closed = issues
+        .iter()
+        .any(|issue| issue.column == CLOSED_COLUMN)
+        .then_some(CLOSED_COLUMN);
+    std::iter::once(NO_STATUS_COLUMN)
+        .chain(status_names(project))
+        .chain(closed)
+        .map(str::to_string)
+        .collect()
 }
 
-pub fn parse_issues(json: &str, closed_since: &str) -> Result<Vec<Issue>> {
+pub fn parse_board(json: &str, closed_since: &str) -> Result<Board> {
     let repository: IssuesRepository = parse_repository(json)?;
-    let project = first_project(&repository.projects_v2);
+    let project = repository.projects_v2.nodes.first();
     let recently_closed = repository.closed.nodes.into_iter().filter(|issue| {
         issue
             .closed_at
             .as_deref()
             .is_some_and(|closed| closed >= closed_since)
     });
-    Ok(repository
+    let issues: Vec<Issue> = repository
         .open
         .nodes
         .into_iter()
         .chain(recently_closed)
         .map(|node| to_issue(node, project))
-        .collect())
+        .collect();
+    Ok(Board {
+        columns: board_columns(project, &issues),
+        issues,
+    })
 }
 
 pub fn parse_issue_detail(json: &str) -> Result<IssueDetail> {
     let repository: IssueRepository = parse_repository(json)?;
-    let project = first_project(&repository.projects_v2);
+    let project = repository.projects_v2.nodes.first();
     let node = repository.issue;
     Ok(IssueDetail {
         issue: to_issue(node.issue, project),
@@ -421,20 +453,26 @@ pub fn parse_issue_detail(json: &str) -> Result<IssueDetail> {
     })
 }
 
-pub fn parse_move_target(json: &str, column: Column) -> Result<Option<MoveTarget>> {
+pub fn parse_move_target(json: &str, to: BoardMove) -> Result<Option<MoveTarget>> {
     let repository: MoveTargetRepository = parse_repository(json)?;
     let Some(project) = repository.projects_v2.nodes.into_iter().next() else {
         return Ok(None);
     };
     let Some(field) = project.field else {
-        bail!("The GitHub Project has no \"Status\" field.");
+        return Ok(None);
     };
-    let Some(option) = field
+    let names: Vec<String> = field
         .options
-        .into_iter()
-        .find(|option| option.name.eq_ignore_ascii_case(column.title()))
-    else {
-        bail!("The GitHub Project has no status \"{}\".", column.title());
+        .iter()
+        .map(|option| option.name.clone())
+        .collect();
+    let Some(option) = matching_column(&names, to).and_then(|wanted| {
+        field
+            .options
+            .into_iter()
+            .find(|option| option.name == wanted)
+    }) else {
+        return Ok(None);
     };
     let item_id = repository
         .issue
@@ -668,13 +706,13 @@ impl Provider for GitHub {
         ProviderKind::GitHub
     }
 
-    fn issues(&self) -> Result<Vec<Issue>> {
-        let query = format!("{ISSUES_QUERY}\n{ISSUE_FRAGMENT}");
-        parse_issues(&self.graphql(&query, &[])?, &days_ago(RECENT_DAYS))
+    fn board(&self) -> Result<Board> {
+        let query = format!("{ISSUES_QUERY}\n{ISSUE_FRAGMENT}\n{PROJECT_FRAGMENT}");
+        parse_board(&self.graphql(&query, &[])?, &days_ago(RECENT_DAYS))
     }
 
     fn issue(&self, id: u64) -> Result<IssueDetail> {
-        let query = format!("{ISSUE_QUERY}\n{ISSUE_FRAGMENT}");
+        let query = format!("{ISSUE_QUERY}\n{ISSUE_FRAGMENT}\n{PROJECT_FRAGMENT}");
         parse_issue_detail(&self.graphql(&query, &[("number", json!(id))])?)
     }
 
@@ -683,10 +721,14 @@ impl Provider for GitHub {
         Ok(self.issue(number)?.issue)
     }
 
-    fn move_issue(&self, id: u64, column: Column) -> Result<()> {
-        let json = self.graphql(MOVE_TARGET_QUERY, &[("number", json!(id))])?;
-        let Some(target) = parse_move_target(&json, column)? else {
-            log::info!("not moving issue #{id}: no GitHub Project is linked to this repository");
+    fn move_issue(&self, id: u64, to: BoardMove) -> Result<()> {
+        let query = format!("{MOVE_TARGET_QUERY}\n{PROJECT_FRAGMENT}");
+        let json = self.graphql(&query, &[("number", json!(id))])?;
+        let Some(target) = parse_move_target(&json, to)? else {
+            log::info!(
+                "not moving issue #{id}: no linked GitHub Project has a status for {}",
+                to.title()
+            );
             return Ok(());
         };
         let item_id = match &target.item_id {
@@ -704,14 +746,6 @@ impl Provider for GitHub {
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
         self.gh(&assign_to_me_args(id)).map(drop)
-    }
-
-    fn board_setup(&self) -> Result<BoardSetup> {
-        Ok(BoardSetup::Ready)
-    }
-
-    fn create_board_labels(&self) -> Result<()> {
-        Ok(())
     }
 
     fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
@@ -770,10 +804,10 @@ mod tests {
         crate::provider::fixture("github", name)
     }
 
-    fn columns(issues: &[Issue]) -> Vec<(u64, Column)> {
+    fn columns(issues: &[Issue]) -> Vec<(u64, &str)> {
         issues
             .iter()
-            .map(|issue| (issue.id, issue.column))
+            .map(|issue| (issue.id, issue.column.as_str()))
             .collect()
     }
 
@@ -785,10 +819,36 @@ mod tests {
     }
 
     #[test]
-    fn issue_labels_carry_their_color_as_hash_rrggbb() {
-        let issues = parse_issues(&fixture("issues.json"), "2026-11-01").unwrap();
+    fn the_project_status_options_become_the_columns_after_no_status() {
+        let board = parse_board(&fixture("issues.json"), "2026-12-01").unwrap();
 
-        let wish_list = issues.iter().find(|issue| issue.id == 188).unwrap();
+        assert_eq!(
+            board.columns,
+            [NO_STATUS_COLUMN, "Todo", "In Progress", "Done"]
+        );
+    }
+
+    #[test]
+    fn closed_issues_without_a_status_add_a_closed_column_at_the_end() {
+        let board = parse_board(&fixture("issues.json"), "2026-11-01").unwrap();
+
+        assert_eq!(
+            board.columns,
+            [
+                NO_STATUS_COLUMN,
+                "Todo",
+                "In Progress",
+                "Done",
+                CLOSED_COLUMN
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_labels_carry_their_color_as_hash_rrggbb() {
+        let board = parse_board(&fixture("issues.json"), "2026-11-01").unwrap();
+
+        let wish_list = board.issues.iter().find(|issue| issue.id == 188).unwrap();
         assert_eq!(
             wish_list.labels,
             [label("enhancement", "#a2eeef"), label("support", "#fbca04")]
@@ -796,21 +856,36 @@ mod tests {
     }
 
     #[test]
-    fn issues_take_their_column_from_the_linked_project_status() {
-        let issues = parse_issues(&fixture("issues.json"), "2026-11-01").unwrap();
+    fn issues_take_their_status_in_the_linked_project_as_column_or_no_status_or_closed() {
+        let board = parse_board(&fixture("issues.json"), "2026-11-01").unwrap();
 
         assert_eq!(
-            columns(&issues),
+            columns(&board.issues)[..6],
             [
-                (178, Column::Todo),
-                (187, Column::Todo),
-                (119, Column::InProgress),
-                (126, Column::Todo),
-                (188, Column::Done),
-                (182, Column::Done),
-                (133, Column::Done),
+                (178, NO_STATUS_COLUMN),
+                (187, "Todo"),
+                (119, "In Progress"),
+                (126, "Todo"),
+                (188, CLOSED_COLUMN),
+                (182, "Done"),
             ]
         );
+    }
+
+    #[test]
+    fn a_closed_issue_whose_status_is_no_project_option_is_closed() {
+        let board = parse_board(&fixture("issues.json"), "2026-11-01").unwrap();
+
+        let unknown = board.issues.iter().find(|issue| issue.id == 133).unwrap();
+        assert_eq!(unknown.column, CLOSED_COLUMN);
+    }
+
+    #[test]
+    fn issues_carry_assignees_labels_and_url() {
+        let issues = parse_board(&fixture("issues.json"), "2026-11-01")
+            .unwrap()
+            .issues;
+
         assert_eq!(issues[1].assignees, ["user1"]);
         assert_eq!(issues[0].labels, [label("documentation", "#0075ca")]);
         assert_eq!(issues[0].url, "https://github.com/acme/shop/issues/178");
@@ -818,22 +893,36 @@ mod tests {
 
     #[test]
     fn issues_closed_before_the_cutoff_are_left_out() {
-        let issues = parse_issues(&fixture("issues.json"), "2026-11-10").unwrap();
+        let board = parse_board(&fixture("issues.json"), "2026-11-10").unwrap();
 
-        let closed: Vec<u64> = issues
-            .iter()
-            .filter(|issue| issue.column == Column::Done)
-            .map(|issue| issue.id)
-            .collect();
-        assert_eq!(closed, [188]);
+        let ids: Vec<u64> = board.issues.iter().map(|issue| issue.id).collect();
+        assert_eq!(ids, [178, 187, 119, 126, 188]);
     }
 
     #[test]
-    fn without_a_project_open_issues_are_todo_and_closed_ones_done() {
-        let issues = parse_issues(&fixture("issues_no_project.json"), "2026-11-01").unwrap();
+    fn a_repo_without_a_project_has_open_and_closed_columns() {
+        let board = parse_board(&fixture("issues_no_project.json"), "2026-11-01").unwrap();
 
-        assert!(issues[..4].iter().all(|issue| issue.column == Column::Todo));
-        assert!(issues[4..].iter().all(|issue| issue.column == Column::Done));
+        assert_eq!(board.columns, [OPEN_COLUMN, CLOSED_COLUMN]);
+        assert_eq!(
+            columns(&board.issues),
+            [
+                (178, OPEN_COLUMN),
+                (187, OPEN_COLUMN),
+                (119, OPEN_COLUMN),
+                (126, OPEN_COLUMN),
+                (188, CLOSED_COLUMN),
+                (182, CLOSED_COLUMN),
+                (133, CLOSED_COLUMN),
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_detail_takes_its_status_in_the_linked_project_as_column() {
+        let detail = parse_issue_detail(&fixture("issue.json")).unwrap();
+
+        assert_eq!(detail.issue.column, "Todo");
     }
 
     #[test]
@@ -841,7 +930,6 @@ mod tests {
         let detail = parse_issue_detail(&fixture("issue.json")).unwrap();
 
         assert_eq!(detail.issue.id, 187);
-        assert_eq!(detail.issue.column, Column::Todo);
         assert_eq!(
             detail.comments,
             [Comment {
@@ -854,8 +942,9 @@ mod tests {
     }
 
     #[test]
-    fn move_target_matches_the_status_option_ignoring_case() {
-        let target = parse_move_target(&fixture("move_target.json"), Column::InProgress).unwrap();
+    fn move_target_is_the_status_option_matching_in_progress() {
+        let target =
+            parse_move_target(&fixture("move_target.json"), BoardMove::InProgress).unwrap();
 
         assert_eq!(
             target,
@@ -870,9 +959,10 @@ mod tests {
     }
 
     #[test]
-    fn moving_to_a_status_the_project_lacks_is_an_error() {
-        let error = parse_move_target(&fixture("move_target.json"), Column::OnHold).unwrap_err();
-        assert!(error.to_string().contains("on hold"), "{error}");
+    fn moving_to_a_status_the_project_lacks_has_no_target() {
+        let target =
+            parse_move_target(&fixture("move_target.json"), BoardMove::ReadyToReview).unwrap();
+        assert_eq!(target, None);
     }
 
     #[test]
@@ -880,7 +970,33 @@ mod tests {
         let json = r#"{"data":{"repository":{"projectsV2":{"nodes":[]},
             "issue":{"id":"I_1","projectItems":{"nodes":[]}}}}}"#;
 
-        assert_eq!(parse_move_target(json, Column::Done).unwrap(), None);
+        assert_eq!(
+            parse_move_target(json, BoardMove::InProgress).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn moving_in_a_project_without_a_status_field_has_no_target() {
+        let json = r#"{"data":{"repository":{"projectsV2":{"nodes":[{"id":"P","field":null}]},
+            "issue":{"id":"I_1","projectItems":{"nodes":[]}}}}}"#;
+
+        assert_eq!(
+            parse_move_target(json, BoardMove::InProgress).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn moving_an_issue_not_yet_in_the_project_targets_it_without_an_item() {
+        let json = r#"{"data":{"repository":{"projectsV2":{"nodes":[{"id":"P",
+            "field":{"id":"F","options":[{"id":"O","name":"In Progress"}]}}]},
+            "issue":{"id":"I","projectItems":{"nodes":[{"id":"ITEM","project":{"id":"OTHER"}}]}}}}}"#;
+
+        assert_eq!(
+            parse_move_target(json, BoardMove::InProgress).unwrap(),
+            Some(target(None))
+        );
     }
 
     #[test]

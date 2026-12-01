@@ -6,10 +6,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
-    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
-    ReviewVerdict, cli, column_from_gitlab_labels, days_ago, gitlab_workflow_label,
-    normalize_color, origin, owned, parse_remote, verdict_outcome,
+    Board, BoardMove, CLOSED_COLUMN, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label,
+    MergeRequest, MrState, OPEN_COLUMN, Pipeline, Provider, ProviderKind, RECENT_DAYS,
+    ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago, matching_column, normalize_color,
+    origin, owned, parse_remote, verdict_outcome,
 };
 
 const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft
@@ -78,6 +78,67 @@ impl From<LabelJson> for Label {
 }
 
 #[derive(Deserialize)]
+struct BoardJson {
+    #[serde(default)]
+    hide_backlog_list: bool,
+    #[serde(default)]
+    hide_closed_list: bool,
+    lists: Vec<ListJson>,
+}
+
+#[derive(Deserialize)]
+struct ListJson {
+    label: Option<ListLabel>,
+    #[serde(default)]
+    position: i64,
+}
+
+#[derive(Deserialize)]
+struct ListLabel {
+    name: String,
+}
+
+pub struct BoardLists {
+    labels: Vec<String>,
+    show_open: bool,
+    show_closed: bool,
+}
+
+impl BoardLists {
+    fn without_board() -> Self {
+        Self {
+            labels: Vec::new(),
+            show_open: true,
+            show_closed: true,
+        }
+    }
+
+    pub fn columns(&self) -> Vec<String> {
+        let open = self.show_open.then(|| OPEN_COLUMN.to_string());
+        let closed = self.show_closed.then(|| CLOSED_COLUMN.to_string());
+        open.into_iter()
+            .chain(self.labels.iter().cloned())
+            .chain(closed)
+            .collect()
+    }
+}
+
+impl From<BoardJson> for BoardLists {
+    fn from(mut board: BoardJson) -> Self {
+        board.lists.sort_by_key(|list| list.position);
+        Self {
+            labels: board
+                .lists
+                .into_iter()
+                .filter_map(|list| list.label.map(|label| label.name))
+                .collect(),
+            show_open: !board.hide_backlog_list,
+            show_closed: !board.hide_closed_list,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct NoteJson {
     body: String,
     author: User,
@@ -112,11 +173,6 @@ struct DraftId {
 #[derive(Deserialize)]
 struct Iid {
     iid: u64,
-}
-
-#[derive(Deserialize)]
-struct Name {
-    name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -207,14 +263,43 @@ fn read<T: DeserializeOwned>(json: &str) -> Result<T> {
     serde_json::from_str(json).context("read glab output")
 }
 
-fn to_issue(json: IssueJson) -> Issue {
+pub fn parse_board_lists(json: &str) -> Result<BoardLists> {
+    let boards: Vec<BoardJson> = read(json)?;
+    Ok(match boards.into_iter().next() {
+        Some(board) => board.into(),
+        None => BoardLists::without_board(),
+    })
+}
+
+pub fn board_lists_or_default(fetched: Result<String>) -> Result<BoardLists> {
+    match fetched {
+        Ok(json) => parse_board_lists(&json),
+        Err(err) => {
+            log::warn!("could not read the GitLab boards, showing Open and Closed only: {err:#}");
+            Ok(BoardLists::without_board())
+        }
+    }
+}
+
+fn column_of(state: &IssueState, labels: &[Label], lists: &BoardLists) -> String {
+    if *state == IssueState::Closed {
+        return CLOSED_COLUMN.to_string();
+    }
+    lists
+        .labels
+        .iter()
+        .find(|list| labels.iter().any(|label| &label.name == *list))
+        .cloned()
+        .unwrap_or_else(|| OPEN_COLUMN.to_string())
+}
+
+fn to_issue(json: IssueJson, lists: &BoardLists) -> Issue {
     let labels: Vec<Label> = json.labels.into_iter().map(Label::from).collect();
-    let column = column_from_gitlab_labels(&labels, json.state == IssueState::Closed);
     Issue {
         id: json.iid,
         title: json.title,
         body: json.description.unwrap_or_default(),
-        column,
+        column: column_of(&json.state, &labels, lists),
         assignees: json.assignees.into_iter().map(|a| a.username).collect(),
         labels,
         url: json.web_url,
@@ -229,11 +314,16 @@ fn to_comment(note: NoteJson) -> Comment {
     }
 }
 
-pub fn parse_issue(json: &str) -> Result<Issue> {
-    Ok(to_issue(read(json)?))
+pub fn parse_issue(json: &str, lists: &BoardLists) -> Result<Issue> {
+    Ok(to_issue(read(json)?, lists))
 }
 
-pub fn parse_issues(open: &str, closed: &str, closed_since: &str) -> Result<Vec<Issue>> {
+pub fn parse_issues(
+    open: &str,
+    closed: &str,
+    closed_since: &str,
+    lists: &BoardLists,
+) -> Result<Vec<Issue>> {
     let open: Vec<IssueJson> = read(open)?;
     let closed: Vec<IssueJson> = read(closed)?;
     let recently_closed = closed.into_iter().filter(|issue| {
@@ -245,15 +335,20 @@ pub fn parse_issues(open: &str, closed: &str, closed_since: &str) -> Result<Vec<
     Ok(open
         .into_iter()
         .chain(recently_closed)
-        .map(to_issue)
+        .map(|issue| to_issue(issue, lists))
         .collect())
 }
 
-pub fn parse_issue_detail(issue: &str, notes: &str, related: &str) -> Result<IssueDetail> {
+pub fn parse_issue_detail(
+    issue: &str,
+    notes: &str,
+    related: &str,
+    lists: &BoardLists,
+) -> Result<IssueDetail> {
     let notes: Vec<NoteJson> = read(notes)?;
     let related: Vec<Iid> = read(related)?;
     Ok(IssueDetail {
-        issue: parse_issue(issue)?,
+        issue: parse_issue(issue, lists)?,
         comments: notes
             .into_iter()
             .filter(|note| !note.system)
@@ -261,17 +356,6 @@ pub fn parse_issue_detail(issue: &str, notes: &str, related: &str) -> Result<Iss
             .collect(),
         linked_mrs: related.into_iter().map(|mr| mr.iid).collect(),
     })
-}
-
-pub fn missing_workflow_labels(labels: &str) -> Result<Vec<Column>> {
-    let labels: Vec<Name> = read(labels)?;
-    Ok(Column::ALL
-        .into_iter()
-        .filter(|column| {
-            let wanted = gitlab_workflow_label(*column);
-            !labels.iter().any(|label| label.name == wanted)
-        })
-        .collect())
 }
 
 fn pipeline(head: Option<HeadPipeline>) -> Pipeline {
@@ -389,25 +473,29 @@ pub fn create_issue_args(title: &str, body: &str) -> Vec<String> {
     ])
 }
 
-pub fn move_issue_args(id: u64, column: Column, missing: &[Column]) -> Option<Vec<String>> {
-    if missing.contains(&column) {
-        return None;
-    }
-    let others: Vec<String> = Column::ALL
-        .into_iter()
-        .filter(|other| *other != column)
-        .map(gitlab_workflow_label)
+pub fn move_issue_args(id: u64, to: BoardMove, lists: &BoardLists) -> Option<Vec<String>> {
+    let target = matching_column(&lists.labels, to)?;
+    let others: Vec<&str> = lists
+        .labels
+        .iter()
+        .map(String::as_str)
+        .filter(|label| *label != target)
         .collect();
-    Some(owned(&[
+    let mut args = owned(&[
         "api",
         "--method",
         "PUT",
         &format!("{PROJECT}/issues/{id}"),
         "-f",
-        &format!("add_labels={}", gitlab_workflow_label(column)),
-        "-f",
-        &format!("remove_labels={}", others.join(",")),
-    ]))
+        &format!("add_labels={target}"),
+    ]);
+    if !others.is_empty() {
+        args.extend(owned(&[
+            "-f",
+            &format!("remove_labels={}", others.join(",")),
+        ]));
+    }
+    Some(args)
 }
 
 pub fn assign_args(id: u64, username: &str) -> Vec<String> {
@@ -417,30 +505,6 @@ pub fn assign_args(id: u64, username: &str) -> Vec<String> {
         &id.to_string(),
         "--assignee",
         &format!("+{username}"),
-    ])
-}
-
-fn label_color(column: Column) -> &'static str {
-    match column {
-        Column::Todo => "#6699cc",
-        Column::InProgress => "#1f75cb",
-        Column::ReadyToReview => "#8fbc8f",
-        Column::InReview => "#9e5bd9",
-        Column::OnHold => "#e6a23c",
-        Column::Done => "#108548",
-    }
-}
-
-pub fn create_label_args(column: Column) -> Vec<String> {
-    owned(&[
-        "api",
-        "--method",
-        "POST",
-        &format!("{PROJECT}/labels"),
-        "-f",
-        &format!("name={}", gitlab_workflow_label(column)),
-        "-f",
-        &format!("color={}", label_color(column)),
     ])
 }
 
@@ -586,6 +650,10 @@ impl GitLab {
         self.glab(&owned(&["api", "--paginate", endpoint]))
     }
 
+    fn board_lists(&self) -> Result<BoardLists> {
+        board_lists_or_default(self.get(&format!("{PROJECT}/boards")))
+    }
+
     fn graphql(&self, query: &str, extra: &[(&str, &str)]) -> Result<Vec<MergeRequest>> {
         let path = parse_remote(&origin(&self.repo)?).path;
         let mut args = owned(&[
@@ -604,12 +672,6 @@ impl GitLab {
 
     fn username(&self) -> Result<String> {
         parse_username(&self.glab(&owned(&["api", "user"]))?)
-    }
-
-    fn missing_labels(&self) -> Result<Vec<Column>> {
-        missing_workflow_labels(
-            &self.get(&format!("{PROJECT}/labels?per_page=100&search=workflow"))?,
-        )
     }
 
     fn create_draft(&self, number: u64, note: &Value) -> Result<u64> {
@@ -635,7 +697,8 @@ impl Provider for GitLab {
         ProviderKind::GitLab
     }
 
-    fn issues(&self) -> Result<Vec<Issue>> {
+    fn board(&self) -> Result<Board> {
+        let lists = self.board_lists()?;
         let since = days_ago(RECENT_DAYS);
         let open = self.get(&format!(
             "{PROJECT}/issues?state=opened&per_page=100&with_labels_details=true"
@@ -643,7 +706,10 @@ impl Provider for GitLab {
         let closed = self.get(&format!(
             "{PROJECT}/issues?state=closed&updated_after={since}T00:00:00Z&per_page=100&with_labels_details=true"
         ))?;
-        parse_issues(&open, &closed, &since)
+        Ok(Board {
+            columns: lists.columns(),
+            issues: parse_issues(&open, &closed, &since, &lists)?,
+        })
     }
 
     fn issue(&self, id: u64) -> Result<IssueDetail> {
@@ -652,18 +718,19 @@ impl Provider for GitLab {
             "{PROJECT}/issues/{id}/notes?sort=asc&per_page=100"
         ))?;
         let related = self.get(&format!("{PROJECT}/issues/{id}/related_merge_requests"))?;
-        parse_issue_detail(&issue, &notes, &related)
+        parse_issue_detail(&issue, &notes, &related, &self.board_lists()?)
     }
 
     fn create_issue(&self, title: &str, body: &str) -> Result<Issue> {
-        parse_issue(&self.glab(&create_issue_args(title, body))?)
+        let lists = self.board_lists()?;
+        parse_issue(&self.glab(&create_issue_args(title, body))?, &lists)
     }
 
-    fn move_issue(&self, id: u64, column: Column) -> Result<()> {
-        let Some(args) = move_issue_args(id, column, &self.missing_labels()?) else {
+    fn move_issue(&self, id: u64, to: BoardMove) -> Result<()> {
+        let Some(args) = move_issue_args(id, to, &self.board_lists()?) else {
             log::info!(
-                "not moving issue #{id}: the project has no label {}",
-                gitlab_workflow_label(column)
+                "not moving issue #{id}: the board has no list for {}",
+                to.title()
             );
             return Ok(());
         };
@@ -672,24 +739,6 @@ impl Provider for GitLab {
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
         self.glab(&assign_args(id, &self.username()?)).map(drop)
-    }
-
-    fn board_setup(&self) -> Result<BoardSetup> {
-        let missing = self.missing_labels()?;
-        if missing.is_empty() {
-            return Ok(BoardSetup::Ready);
-        }
-        Ok(BoardSetup::MissingLabels(missing))
-    }
-
-    fn create_board_labels(&self) -> Result<()> {
-        let BoardSetup::MissingLabels(missing) = self.board_setup()? else {
-            return Ok(());
-        };
-        for column in missing {
-            self.glab(&create_label_args(column))?;
-        }
-        Ok(())
     }
 
     fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
@@ -767,34 +816,108 @@ mod tests {
         }
     }
 
+    fn columns(json: &str) -> Vec<String> {
+        parse_board_lists(json).unwrap().columns()
+    }
+
     #[test]
-    fn issues_take_their_column_from_workflow_labels() {
-        let issues = parse_issues(
+    fn columns_are_open_then_the_first_boards_label_lists_by_position_then_closed() {
+        assert_eq!(
+            columns(&fixture("boards.json")),
+            [OPEN_COLUMN, "in progress", "review", CLOSED_COLUMN]
+        );
+    }
+
+    #[test]
+    fn a_hidden_open_list_is_left_out_of_the_columns() {
+        let board = r#"[{"hide_backlog_list": true, "hide_closed_list": false,
+            "lists": [{"label": {"name": "doing"}, "position": 0, "list_type": "label"}]}]"#;
+
+        assert_eq!(columns(board), ["doing", CLOSED_COLUMN]);
+    }
+
+    #[test]
+    fn a_hidden_closed_list_is_left_out_of_the_columns() {
+        let board = r#"[{"hide_backlog_list": false, "hide_closed_list": true,
+            "lists": [{"label": {"name": "doing"}, "position": 0, "list_type": "label"}]}]"#;
+
+        assert_eq!(columns(board), [OPEN_COLUMN, "doing"]);
+    }
+
+    #[test]
+    fn a_board_without_hide_flags_or_positions_shows_every_list_in_given_order() {
+        let board = r#"[{"lists": [{"label": {"name": "doing"}}, {"label": {"name": "review"}}]}]"#;
+
+        assert_eq!(
+            columns(board),
+            [OPEN_COLUMN, "doing", "review", CLOSED_COLUMN]
+        );
+    }
+
+    #[test]
+    fn a_failed_boards_read_falls_back_to_open_and_closed_columns() {
+        let lists = board_lists_or_default(Err(anyhow::anyhow!("403 Forbidden"))).unwrap();
+
+        assert_eq!(lists.columns(), [OPEN_COLUMN, CLOSED_COLUMN]);
+    }
+
+    #[test]
+    fn a_successful_boards_read_gives_the_board_lists() {
+        let lists = board_lists_or_default(Ok(fixture("boards.json"))).unwrap();
+
+        assert_eq!(
+            lists.columns(),
+            [OPEN_COLUMN, "in progress", "review", CLOSED_COLUMN]
+        );
+    }
+
+    #[test]
+    fn a_project_without_a_board_has_open_and_closed_columns() {
+        assert_eq!(columns("[]"), [OPEN_COLUMN, CLOSED_COLUMN]);
+    }
+
+    fn board_lists() -> BoardLists {
+        parse_board_lists(&fixture("boards.json")).unwrap()
+    }
+
+    fn issues(closed_since: &str) -> Vec<Issue> {
+        parse_issues(
             &fixture("issues_open.json"),
             &fixture("issues_closed.json"),
-            "2026-01-01",
+            closed_since,
+            &board_lists(),
         )
-        .unwrap();
+        .unwrap()
+    }
 
-        let columns: Vec<_> = issues
-            .iter()
+    #[test]
+    fn an_issue_lands_in_its_board_list_open_without_one_and_closed_when_closed() {
+        let columns: Vec<_> = issues("2026-01-01")
+            .into_iter()
             .map(|issue| (issue.id, issue.column))
             .collect();
+
         assert_eq!(
             columns,
             [
-                (45, Column::InProgress),
-                (43, Column::Todo),
-                (40, Column::OnHold),
-                (46, Column::Done),
-                (44, Column::Done),
-                (42, Column::Done),
+                (45, "review".to_string()),
+                (43, OPEN_COLUMN.to_string()),
+                (40, OPEN_COLUMN.to_string()),
+                (46, CLOSED_COLUMN.to_string()),
+                (44, CLOSED_COLUMN.to_string()),
+                (42, CLOSED_COLUMN.to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn issues_carry_their_colored_labels_and_url() {
+        let issues = issues("2026-01-01");
+
         assert_eq!(
             issues[0].labels,
             [
-                label("workflow::in progress", Some("#428bca")),
+                label("review", Some("#428bca")),
                 label("Performance", Some("#dc143c")),
             ]
         );
@@ -806,16 +929,9 @@ mod tests {
 
     #[test]
     fn issues_closed_before_the_cutoff_are_left_out() {
-        let issues = parse_issues(
-            &fixture("issues_open.json"),
-            &fixture("issues_closed.json"),
-            "2026-08-01",
-        )
-        .unwrap();
-
-        let closed: Vec<u64> = issues
+        let closed: Vec<u64> = issues("2026-08-01")
             .iter()
-            .filter(|issue| issue.column == Column::Done)
+            .filter(|issue| issue.column == CLOSED_COLUMN)
             .map(|issue| issue.id)
             .collect();
         assert_eq!(closed, [46, 42]);
@@ -828,20 +944,25 @@ mod tests {
         }
     }
 
+    const PLAIN_ISSUE: &str = r#"{"iid": 47, "title": "Add footer", "description": null,
+        "state": "opened", "closed_at": null, "labels": ["web", "in progress"], "assignees": [],
+        "web_url": "https://gitlab.example.com/acme/shop/-/issues/47"}"#;
+
     #[test]
     fn an_issue_with_plain_label_names_has_labels_without_color() {
-        let issue = parse_issue(
-            r#"{"iid": 47, "title": "Add footer", "description": null, "state": "opened",
-                "closed_at": null, "labels": ["web", "workflow::in progress"], "assignees": [],
-                "web_url": "https://gitlab.example.com/acme/shop/-/issues/47"}"#,
-        )
-        .unwrap();
+        let issue = parse_issue(PLAIN_ISSUE, &board_lists()).unwrap();
 
         assert_eq!(
             issue.labels,
-            [label("web", None), label("workflow::in progress", None)]
+            [label("web", None), label("in progress", None)]
         );
-        assert_eq!(issue.column, Column::InProgress);
+    }
+
+    #[test]
+    fn a_single_issue_lands_in_the_board_list_of_its_label() {
+        let issue = parse_issue(PLAIN_ISSUE, &board_lists()).unwrap();
+
+        assert_eq!(issue.column, "in progress");
     }
 
     #[test]
@@ -850,11 +971,12 @@ mod tests {
             &fixture("issue.json"),
             &fixture("issue_notes.json"),
             &fixture("issue_mrs.json"),
+            &board_lists(),
         )
         .unwrap();
 
         assert_eq!(detail.issue.id, 41);
-        assert_eq!(detail.issue.column, Column::Done);
+        assert_eq!(detail.issue.column, CLOSED_COLUMN);
         assert_eq!(detail.issue.labels[2], label("UI/UX", Some("#ffecdb")));
         assert_eq!(detail.comments.len(), 1);
         assert_eq!(detail.comments[0].body, "Looks good to me.");
@@ -959,21 +1081,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_workflow_labels_are_listed_in_board_order() {
-        let missing = missing_workflow_labels(&fixture("labels.json")).unwrap();
-
-        assert_eq!(
-            missing,
-            [
-                Column::InProgress,
-                Column::ReadyToReview,
-                Column::InReview,
-                Column::OnHold,
-            ]
-        );
-    }
-
-    #[test]
     fn diff_refs_come_from_the_merge_request() {
         let refs = parse_diff_refs(&fixture("mr.json")).unwrap();
         assert_eq!(refs.head_sha, "9999999999999999999999999999999999999999");
@@ -997,26 +1104,75 @@ mod tests {
     }
 
     #[test]
-    fn moving_swaps_the_workflow_label_only() {
+    fn moving_adds_the_target_list_label_and_removes_only_the_other_list_labels() {
         assert_eq!(
-            move_issue_args(7, Column::Done, &[]).unwrap(),
+            move_issue_args(7, BoardMove::ReadyToReview, &board_lists()).unwrap(),
             [
                 "api",
                 "--method",
                 "PUT",
                 "projects/:id/issues/7",
                 "-f",
-                "add_labels=workflow::done",
+                "add_labels=review",
                 "-f",
-                "remove_labels=workflow::todo,workflow::in progress,workflow::ready to review,\
-                 workflow::in review,workflow::on hold"
+                "remove_labels=in progress",
             ]
         );
     }
 
     #[test]
-    fn moving_to_a_column_without_a_project_label_does_nothing() {
-        assert_eq!(move_issue_args(7, Column::OnHold, &[Column::OnHold]), None);
+    fn moving_on_a_board_with_three_lists_removes_the_other_two_labels() {
+        let board = r#"[{"hide_backlog_list": false, "hide_closed_list": false,
+            "lists": [{"label": {"name": "todo"}, "position": 0, "list_type": "label"},
+                {"label": {"name": "in progress"}, "position": 1, "list_type": "label"},
+                {"label": {"name": "review"}, "position": 2, "list_type": "label"}]}]"#;
+        let lists = parse_board_lists(board).unwrap();
+
+        assert_eq!(
+            move_issue_args(7, BoardMove::ReadyToReview, &lists).unwrap(),
+            [
+                "api",
+                "--method",
+                "PUT",
+                "projects/:id/issues/7",
+                "-f",
+                "add_labels=review",
+                "-f",
+                "remove_labels=todo,in progress",
+            ]
+        );
+    }
+
+    #[test]
+    fn moving_on_a_board_with_a_single_list_removes_no_labels() {
+        let board = r#"[{"hide_backlog_list": false, "hide_closed_list": false,
+            "lists": [{"label": {"name": "Doing"}, "position": 0, "list_type": "label"}]}]"#;
+        let lists = parse_board_lists(board).unwrap();
+
+        assert_eq!(
+            move_issue_args(7, BoardMove::InProgress, &lists).unwrap(),
+            [
+                "api",
+                "--method",
+                "PUT",
+                "projects/:id/issues/7",
+                "-f",
+                "add_labels=Doing"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_board_without_a_fitting_list_builds_no_move() {
+        assert_eq!(
+            move_issue_args(7, BoardMove::InProgress, &parse_board_lists("[]").unwrap()),
+            None
+        );
+        let review_only = r#"[{"hide_backlog_list": false, "hide_closed_list": false,
+            "lists": [{"label": {"name": "review"}, "position": 0, "list_type": "label"}]}]"#;
+        let lists = parse_board_lists(review_only).unwrap();
+
+        assert_eq!(move_issue_args(7, BoardMove::InProgress, &lists), None);
     }
 
     #[test]
@@ -1024,23 +1180,6 @@ mod tests {
         assert_eq!(
             assign_args(7, "alice"),
             ["issue", "update", "7", "--assignee", "+alice"]
-        );
-    }
-
-    #[test]
-    fn creating_a_label_posts_its_name_and_color() {
-        assert_eq!(
-            create_label_args(Column::OnHold),
-            [
-                "api",
-                "--method",
-                "POST",
-                "projects/:id/labels",
-                "-f",
-                "name=workflow::on hold",
-                "-f",
-                "color=#e6a23c"
-            ]
         );
     }
 

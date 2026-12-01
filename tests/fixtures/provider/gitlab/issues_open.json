@@ -8,7 +8,7 @@
     "labels": [
       {
         "id": 100,
-        "name": "workflow::in progress",
+        "name": "review",
         "color": "#428BCA",
         "description": null,
         "description_html": "",
@@ -45,7 +45,7 @@
     "labels": [
       {
         "id": 102,
-        "name": "workflow::on hold",
+        "name": "on hold",
         "color": "#8fbc8f",
         "description": null,
         "description_html": "",
