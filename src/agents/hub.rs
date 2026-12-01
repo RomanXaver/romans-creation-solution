@@ -1,13 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription};
 
 use super::config::{AgentConfig, default_agents, load_agents};
 use super::connection::{AgentThread, AgentThreadEvent};
+use super::defaults::{Defaults, load_defaults, save_defaults};
 use super::queue::SlotQueue;
 use super::store::{delete_thread, load_threads};
-use super::thread::{ThreadId, ThreadOptions, ThreadRecord, ThreadStatus};
+use super::thread::{SettingKind, ThreadId, ThreadOptions, ThreadRecord, ThreadStatus};
 use crate::env::task_env;
 use crate::model::{Task, TaskId};
 use crate::paths;
@@ -47,6 +48,9 @@ pub struct AgentHub {
     limits: Limits,
     usage_file: PathBuf,
     usage_write: gpui_kit::Task<()>,
+    defaults: Defaults,
+    defaults_file: PathBuf,
+    defaults_write: gpui_kit::Task<()>,
 }
 
 impl EventEmitter<AgentHubEvent> for AgentHub {}
@@ -70,6 +74,7 @@ impl AgentHub {
         });
         detached.sort_by_key(|record| record.created_at);
         let usage_file = paths::usage_file();
+        let defaults_file = paths::defaults_file();
         Self {
             agents,
             config_error,
@@ -81,6 +86,9 @@ impl AgentHub {
             limits: load_limits(&usage_file),
             usage_file,
             usage_write: gpui_kit::Task::ready(()),
+            defaults: load_defaults(&defaults_file),
+            defaults_file,
+            defaults_write: gpui_kit::Task::ready(()),
         }
     }
 
@@ -93,14 +101,12 @@ impl AgentHub {
             return;
         }
         let limits = self.limits;
-        let previous = std::mem::replace(&mut self.usage_write, gpui_kit::Task::ready(()));
         let usage_file = self.usage_file.clone();
-        self.usage_write = cx.background_spawn(async move {
-            previous.await;
-            if let Err(error) = save_limits(&usage_file, &limits) {
-                log::error!("could not save the usage limits: {error:#}");
-            }
-        });
+        queue_save(
+            &mut self.usage_write,
+            move || save_limits(&usage_file, &limits).context("could not save the usage limits"),
+            cx,
+        );
         cx.emit(AgentHubEvent::Changed);
         cx.notify();
     }
@@ -131,16 +137,10 @@ impl AgentHub {
         options: ThreadOptions,
         cx: &mut Context<Self>,
     ) -> Entity<AgentThread> {
-        let title = options.title.unwrap_or_else(|| {
-            self.config(agent)
-                .map_or_else(|| agent.to_string(), |config| config.title.clone())
-        });
-        let mut record = ThreadRecord::new(task.id, agent.to_string(), title);
-        record.requested_model = options.model;
-        record.extra_env = options.env;
-        record.allowed_paths = options.allowed_paths;
+        let (record, first_prompt) =
+            new_record(&self.defaults, self.config(agent), task.id, agent, options);
         let thread = self.add_thread(record, task, repo, cx);
-        if let Some(prompt) = options.first_prompt {
+        if let Some(prompt) = first_prompt {
             thread.update(cx, |thread, cx| thread.send_prompt(prompt, cx));
         }
         cx.emit(AgentHubEvent::Changed);
@@ -286,6 +286,9 @@ impl AgentHub {
             AgentThreadEvent::TurnRequested => hub.request_turn(thread, cx),
             AgentThreadEvent::TurnEnded => hub.turn_ended(thread, cx),
             AgentThreadEvent::LimitReported(limit) => hub.report_limit(*limit, cx),
+            AgentThreadEvent::SettingAccepted(kind, value) => {
+                hub.setting_accepted(thread, *kind, value.clone(), cx)
+            }
         });
         self.threads.push(HubThread {
             task: task.id,
@@ -316,12 +319,63 @@ impl AgentHub {
         }
     }
 
+    fn setting_accepted(
+        &mut self,
+        thread: Entity<AgentThread>,
+        kind: SettingKind,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.defaults
+            .record(&thread.read(cx).record().agent, kind, value);
+        let defaults = self.defaults.clone();
+        let defaults_file = self.defaults_file.clone();
+        queue_save(
+            &mut self.defaults_write,
+            move || save_defaults(&defaults_file, &defaults).context("could not save the defaults"),
+            cx,
+        );
+    }
+
     fn thread(&self, id: ThreadId, cx: &App) -> Option<Entity<AgentThread>> {
         self.threads
             .iter()
             .find(|entry| entry.thread.read(cx).record().id == id)
             .map(|entry| entry.thread.clone())
     }
+}
+
+fn queue_save(
+    write: &mut gpui_kit::Task<()>,
+    save: impl FnOnce() -> Result<()> + Send + 'static,
+    cx: &mut Context<AgentHub>,
+) {
+    let previous = std::mem::replace(write, gpui_kit::Task::ready(()));
+    *write = cx.background_spawn(async move {
+        previous.await;
+        if let Err(error) = save() {
+            log::error!("{error:#}");
+        }
+    });
+}
+
+fn new_record(
+    defaults: &Defaults,
+    config: Option<&AgentConfig>,
+    task: TaskId,
+    agent: &str,
+    options: ThreadOptions,
+) -> (ThreadRecord, Option<String>) {
+    let options = defaults.resolve(agent, options);
+    let title = options
+        .title
+        .unwrap_or_else(|| config.map_or_else(|| agent.to_string(), |config| config.title.clone()));
+    let mut record = ThreadRecord::new(task, agent.to_string(), title);
+    record.requested_model = options.model;
+    record.requested_effort = options.effort;
+    record.extra_env = options.env;
+    record.allowed_paths = options.allowed_paths;
+    (record, options.first_prompt)
 }
 
 fn request_slot(queue: &mut SlotQueue, agents: &[AgentConfig], record: &ThreadRecord) -> bool {
@@ -601,5 +655,56 @@ mod tests {
 
     fn record_for(task: TaskId) -> ThreadRecord {
         ThreadRecord::new(task, "claude".to_string(), "Claude".to_string())
+    }
+
+    fn opus_high_for_claude() -> Defaults {
+        let mut defaults = Defaults::default();
+        defaults.record("claude", SettingKind::Model, "opus".to_string());
+        defaults.record("claude", SettingKind::Effort, "high".to_string());
+        defaults
+    }
+
+    #[test]
+    fn a_new_thread_requests_the_saved_default_of_its_agent() {
+        let defaults = opus_high_for_claude();
+
+        let (claude, _) = new_record(
+            &defaults,
+            None,
+            TaskId::new(),
+            "claude",
+            ThreadOptions::default(),
+        );
+        let (codex, _) = new_record(
+            &defaults,
+            None,
+            TaskId::new(),
+            "codex",
+            ThreadOptions::default(),
+        );
+
+        assert_eq!(claude.requested_model.as_deref(), Some("opus"));
+        assert_eq!(claude.requested_effort.as_deref(), Some("high"));
+        assert_eq!(codex.requested_model, None);
+        assert_eq!(codex.requested_effort, None);
+    }
+
+    #[test]
+    fn a_new_thread_keeps_the_stage_model_over_the_saved_default() {
+        let options = ThreadOptions {
+            model: Some("sonnet".to_string()),
+            ..ThreadOptions::default()
+        };
+
+        let (record, _) = new_record(
+            &opus_high_for_claude(),
+            None,
+            TaskId::new(),
+            "claude",
+            options,
+        );
+
+        assert_eq!(record.requested_model.as_deref(), Some("sonnet"));
+        assert_eq!(record.requested_effort.as_deref(), Some("high"));
     }
 }

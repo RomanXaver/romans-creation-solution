@@ -314,6 +314,7 @@ pub fn thread_options(
     let prompt = first_prompt(stage, ctx);
     ThreadOptions {
         model: stage.model.clone(),
+        effort: None,
         env,
         first_prompt: Some(match extra_prompt {
             Some(extra) => format!("{prompt}\n\n{extra}"),

@@ -19,6 +19,10 @@ pub fn install_file() -> PathBuf {
     rcs_dir().join("install.json")
 }
 
+pub fn defaults_file() -> PathBuf {
+    rcs_dir().join("defaults.json")
+}
+
 pub fn usage_file() -> PathBuf {
     rcs_dir().join("usage.json")
 }

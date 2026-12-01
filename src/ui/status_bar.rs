@@ -1,14 +1,23 @@
+use std::rc::Rc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex};
-use gpui_kit::{AnyElement, App, Hsla, IntoElement, ParentElement as _, Styled as _, Window, div};
+use gpui_kit::{
+    Anchor, AnyElement, App, Hsla, IntoElement, ParentElement as _, Styled as _, Window, div,
+};
 
-use crate::agents::thread::{ContextUsage, ThreadRecord};
+use crate::agents::thread::{
+    ContextUsage, SessionSetting, SettingChoice, SettingKind, ThreadRecord,
+};
 use crate::model::{Task, Workspace};
 use crate::usage::{
     BAR_CELLS, Level, LimitStatus, LimitWindow, Limits, RateLimit, age_text, context_percent,
     filled_cells, level, local_clock_text, model_label, percent_text, tokens_text,
 };
+
+type OnSetting = Rc<dyn Fn(SettingKind, String, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UpdateStatus {
@@ -31,22 +40,36 @@ pub fn update_text(status: UpdateStatus) -> Option<String> {
     }
 }
 
+pub fn model_text(record: &ThreadRecord, kind: SettingKind) -> Option<String> {
+    record
+        .model
+        .as_deref()
+        .filter(|_| kind == SettingKind::Model)
+        .map(model_label)
+}
+
+pub fn is_current(setting: &SessionSetting, choice: &SettingChoice) -> bool {
+    choice.value == setting.current
+}
+
 pub fn render_status_bar(
     task: Option<(&Workspace, &Task)>,
     thread: Option<&ThreadRecord>,
     limits: &Limits,
     now: u64,
     update: Option<AnyElement>,
+    on_setting: impl Fn(SettingKind, String, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
+    let on_setting: OnSetting = Rc::new(on_setting);
+    let setting = |kind| thread.and_then(|thread| setting_element(thread, kind, &on_setting, cx));
     let [five_hour, week] = limits.windows().map(|(window, limit)| match limit {
         Some(limit) => limit_segment(limit, now, cx),
         None => empty_limit_segment(window, cx),
     });
     let segments = [
-        thread
-            .and_then(|thread| thread.model.as_deref())
-            .map(|model| text(model_label(model), cx.theme().foreground)),
+        setting(SettingKind::Model),
+        setting(SettingKind::Effort),
         thread
             .and_then(|thread| thread.context)
             .and_then(|context| context_segment(context, cx)),
@@ -82,6 +105,43 @@ pub fn update_segment(
             .xsmall()
             .label(label)
             .on_click(move |_, window, cx| on_update(window, cx))
+            .into_any_element(),
+    )
+}
+
+fn setting_element(
+    record: &ThreadRecord,
+    kind: SettingKind,
+    on_setting: &OnSetting,
+    cx: &App,
+) -> Option<AnyElement> {
+    let Some(setting) = record.settings.get(&kind) else {
+        return model_text(record, kind).map(|label| text(label, cx.theme().foreground));
+    };
+    let id = match kind {
+        SettingKind::Model => "model-setting",
+        SettingKind::Effort => "effort-setting",
+    };
+    let on_setting = on_setting.clone();
+    let setting = setting.clone();
+    Some(
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .label(setting.current_name().to_string())
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                setting.choices.iter().fold(menu, |menu, choice| {
+                    let on_setting = on_setting.clone();
+                    let value = choice.value.clone();
+                    menu.item(
+                        PopupMenuItem::new(choice.name.clone())
+                            .checked(is_current(&setting, choice))
+                            .on_click(move |_, window, cx| {
+                                on_setting(kind, value.clone(), window, cx)
+                            }),
+                    )
+                })
+            })
             .into_any_element(),
     )
 }
@@ -196,6 +256,69 @@ fn level_color(level: Level, theme: &Theme) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::TaskId;
+
+    fn record() -> ThreadRecord {
+        ThreadRecord::new(
+            TaskId::new(),
+            "claude".to_string(),
+            "Claude Code".to_string(),
+        )
+    }
+
+    fn setting(current: &str, choices: &[(&str, &str)]) -> SessionSetting {
+        SessionSetting {
+            config_id: "config".to_string(),
+            current: current.to_string(),
+            choices: choices
+                .iter()
+                .map(|(value, name)| SettingChoice {
+                    value: value.to_string(),
+                    name: name.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn only_the_current_choice_is_checked() {
+        let setting = setting("opus", &[("default", "Opus"), ("opus", "Default")]);
+
+        let checked: Vec<bool> = setting
+            .choices
+            .iter()
+            .map(|choice| is_current(&setting, choice))
+            .collect();
+
+        assert_eq!(checked, vec![false, true]);
+    }
+
+    #[test]
+    fn a_reported_model_shows_as_text() {
+        let mut record = record();
+        record.model = Some("claude-opus-4-1-20250805".to_string());
+
+        assert_eq!(
+            model_text(&record, SettingKind::Model),
+            Some(model_label("claude-opus-4-1-20250805"))
+        );
+    }
+
+    #[test]
+    fn effort_has_no_text_fallback() {
+        let mut record = record();
+        record.model = Some("claude-opus-4-1-20250805".to_string());
+        record
+            .settings
+            .insert(SettingKind::Model, setting("opus", &[("opus", "Opus")]));
+
+        assert_eq!(model_text(&record, SettingKind::Effort), None);
+    }
+
+    #[test]
+    fn nothing_known_shows_no_model() {
+        assert_eq!(model_text(&record(), SettingKind::Model), None);
+    }
 
     #[test]
     fn an_available_update_names_the_commit_count() {
