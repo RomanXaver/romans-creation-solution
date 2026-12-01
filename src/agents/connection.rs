@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use super::config::AgentConfig;
 use super::store::save_thread;
-use super::thread::{Entry, ThreadRecord, ThreadStatus, apply_update};
+use super::thread::{
+    Entry, SessionSetting, SettingKind, ThreadRecord, ThreadStatus, apply_update, session_settings,
+};
 use crate::model::unix_now;
 use crate::process::GroupProcess;
 use crate::usage::{RateLimit, reported_limit};
@@ -23,13 +25,13 @@ use crate::usage::{RateLimit, reported_limit};
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 const ALLOW_FILE_ACCESS: &str = "allow";
 const REJECT_FILE_ACCESS: &str = "reject";
-const MODEL_CONFIG_ID: &str = "model";
 
 pub enum AgentThreadEvent {
     Changed,
     TurnRequested,
     TurnEnded,
     LimitReported(RateLimit),
+    SettingAccepted(SettingKind, String),
 }
 
 pub(crate) type PermissionResponder = v1::Responder<acp::RequestPermissionResponse>;
@@ -142,6 +144,15 @@ enum Received {
     Changed,
 }
 
+enum Pick {
+    Accepted,
+    Held,
+    Ask(
+        v1::ConnectionTo<Agent>,
+        Box<acp::SetSessionConfigOptionRequest>,
+    ),
+}
+
 struct Live {
     connection: v1::ConnectionTo<Agent>,
     session_id: acp::SessionId,
@@ -163,6 +174,8 @@ pub struct AgentThread {
     turn: Option<Task<()>>,
     pending_save: Option<Task<()>>,
     deleting: bool,
+    connecting: bool,
+    held_picks: BTreeMap<SettingKind, String>,
 }
 
 impl EventEmitter<AgentThreadEvent> for AgentThread {}
@@ -189,11 +202,84 @@ impl AgentThread {
             turn: None,
             pending_save: None,
             deleting: false,
+            connecting: false,
+            held_picks: BTreeMap::new(),
         }
     }
 
     pub fn record(&self) -> &ThreadRecord {
         &self.record
+    }
+
+    pub fn set_setting(&mut self, kind: SettingKind, value: String, cx: &mut Context<Self>) {
+        let (connection, request) = match self.pick_setting(kind, value.clone()) {
+            Pick::Accepted => return self.setting_accepted(kind, value, cx),
+            Pick::Held => return self.changed(cx),
+            Pick::Ask(connection, request) => (connection, request),
+        };
+        cx.spawn(async move |this, cx| {
+            let answer = change_setting(&connection, *request).await;
+            let _ = this.update(cx, |thread, cx| {
+                if thread.settle_setting(kind, value.clone(), answer) {
+                    thread.setting_accepted(kind, value, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn setting_accepted(&mut self, kind: SettingKind, value: String, cx: &mut Context<Self>) {
+        self.changed(cx);
+        cx.emit(AgentThreadEvent::SettingAccepted(kind, value));
+    }
+
+    fn pick_setting(&mut self, kind: SettingKind, value: String) -> Pick {
+        match (&self.live, self.record.settings.get_mut(&kind)) {
+            (Some(live), Some(setting)) => {
+                let request = acp::SetSessionConfigOptionRequest::new(
+                    live.session_id.clone(),
+                    setting.config_id.clone(),
+                    acp::SessionConfigOptionValue::value_id(value),
+                );
+                return Pick::Ask(live.connection.clone(), Box::new(request));
+            }
+            (Some(_), None) => log::warn!(
+                "the agent offers no {kind:?} setting, keeping {value:?} for the next start"
+            ),
+            (None, Some(setting)) => setting.current = value.clone(),
+            (None, None) => {}
+        }
+        if self.connecting {
+            self.held_picks.insert(kind, value);
+            return Pick::Held;
+        }
+        *requested_mut(&mut self.record, kind) = Some(value);
+        Pick::Accepted
+    }
+
+    fn connect_ended(&mut self, cx: &mut Context<Self>) {
+        for (kind, value) in self.finish_connecting() {
+            self.set_setting(kind, value, cx);
+        }
+    }
+
+    fn finish_connecting(&mut self) -> BTreeMap<SettingKind, String> {
+        self.connecting = false;
+        std::mem::take(&mut self.held_picks)
+    }
+
+    fn settle_setting(
+        &mut self,
+        kind: SettingKind,
+        value: String,
+        answer: Option<BTreeMap<SettingKind, SessionSetting>>,
+    ) -> bool {
+        let Some(settings) = answer else {
+            return false;
+        };
+        self.record.settings = settings;
+        *requested_mut(&mut self.record, kind) = Some(value);
+        true
     }
 
     pub fn is_deleting(&self) -> bool {
@@ -254,6 +340,7 @@ impl AgentThread {
                     None => {
                         self.turn = None;
                         self.record.interrupt();
+                        self.connect_ended(cx);
                         cx.emit(AgentThreadEvent::TurnEnded);
                     }
                 }
@@ -286,6 +373,7 @@ impl AgentThread {
         if self.record.is_busy() {
             self.record.interrupt();
         }
+        self.connect_ended(cx);
         self.changed(cx);
         process
     }
@@ -349,6 +437,7 @@ impl AgentThread {
             .live
             .as_ref()
             .map(|live| (live.connection.clone(), live.session_id.clone()));
+        self.connecting = session.is_none();
         self.turn = Some(cx.spawn(async move |this, cx| {
             let session = match session {
                 Some(session) => Ok(session),
@@ -375,6 +464,7 @@ impl AgentThread {
 
     fn end_turn(&mut self, result: Result<acp::PromptResponse, String>, cx: &mut Context<Self>) {
         self.settle_turn(result);
+        self.connect_ended(cx);
         self.changed(cx);
         cx.emit(AgentThreadEvent::TurnEnded);
     }
@@ -532,12 +622,14 @@ async fn connect(
     })
     .detach();
 
+    let (model, effort) = requested(&record);
     let started = match connected_rx.await {
         Ok(connection) => start_session(
             &connection,
             &cwd,
-            record.session_id,
-            record.requested_model.as_deref(),
+            record.session_id.clone(),
+            model,
+            effort,
             &events,
         )
         .await
@@ -560,9 +652,24 @@ async fn connect(
             _io: io,
         });
         thread.changed(cx);
+        thread.connect_ended(cx);
     })
     .map_err(|error| error.to_string())?;
     Ok((connection, session_id))
+}
+
+fn requested(record: &ThreadRecord) -> (Option<&str>, Option<&str>) {
+    (
+        record.requested_model.as_deref(),
+        record.requested_effort.as_deref(),
+    )
+}
+
+fn requested_mut(record: &mut ThreadRecord, kind: SettingKind) -> &mut Option<String> {
+    match kind {
+        SettingKind::Model => &mut record.requested_model,
+        SettingKind::Effort => &mut record.requested_effort,
+    }
 }
 
 fn spawn_agent(
@@ -675,6 +782,7 @@ pub(crate) async fn start_session(
     cwd: &Path,
     resume: Option<String>,
     model: Option<&str>,
+    effort: Option<&str>,
     events: &mpsc::UnboundedSender<AgentEvent>,
 ) -> agent_client_protocol::Result<acp::SessionId> {
     let initialize = acp::InitializeRequest::new(ProtocolVersion::V1)
@@ -687,6 +795,7 @@ pub(crate) async fn start_session(
         )
         .client_info(acp::Implementation::new("rcs", env!("CARGO_PKG_VERSION")));
     let response = connection.send_request(initialize).block_task().await?;
+    let requested = [(SettingKind::Model, model), (SettingKind::Effort, effort)];
     if let Some(session_id) = resume
         && response.agent_capabilities.load_session
     {
@@ -699,9 +808,8 @@ pub(crate) async fn start_session(
         let _ = events.unbounded_send(AgentEvent::ReplayFinished);
         match loaded {
             Ok(loaded) => {
-                if let Some(model) = model {
-                    set_model(connection, &session_id, loaded.config_options, model).await;
-                }
+                let options = loaded.config_options.unwrap_or_default();
+                apply_settings(connection, &session_id, options, requested, events).await;
                 return Ok(session_id);
             }
             Err(error) => {
@@ -713,63 +821,84 @@ pub(crate) async fn start_session(
         .send_request(acp::NewSessionRequest::new(cwd))
         .block_task()
         .await?;
-    if let Some(model) = model {
-        set_model(
-            connection,
-            &session.session_id,
-            session.config_options,
-            model,
-        )
-        .await;
-    }
+    let options = session.config_options.unwrap_or_default();
+    apply_settings(connection, &session.session_id, options, requested, events).await;
     Ok(session.session_id)
 }
 
-async fn set_model(
+async fn apply_settings(
     connection: &v1::ConnectionTo<Agent>,
     session_id: &acp::SessionId,
-    options: Option<Vec<acp::SessionConfigOption>>,
-    model: &str,
+    mut options: Vec<acp::SessionConfigOption>,
+    requested: [(SettingKind, Option<&str>); 2],
+    events: &mpsc::UnboundedSender<AgentEvent>,
 ) {
-    let Some((config_id, value)) = model_choice(&options.unwrap_or_default(), model) else {
-        log::warn!("the agent offers no model {model:?}, keeping its default");
+    for (kind, value) in requested {
+        let Some(value) = value else {
+            continue;
+        };
+        let Some((config_id, value)) = setting_choice(&options, kind, value) else {
+            log::warn!("the agent offers no {kind:?} {value:?}, keeping its default");
+            continue;
+        };
+        let request = acp::SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            config_id,
+            acp::SessionConfigOptionValue::value_id(value),
+        );
+        if let Some(changed) = set_config_option(connection, request).await {
+            options = changed;
+        }
+    }
+    if options.is_empty() {
         return;
-    };
-    let request = acp::SetSessionConfigOptionRequest::new(session_id.clone(), config_id, value);
-    if let Err(error) = connection.send_request(request).block_task().await {
-        log::warn!("could not set the model to {model:?}: {error}");
+    }
+    let update = acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options));
+    let _ = events.unbounded_send(AgentEvent::Update(update));
+}
+
+async fn set_config_option(
+    connection: &v1::ConnectionTo<Agent>,
+    request: acp::SetSessionConfigOptionRequest,
+) -> Option<Vec<acp::SessionConfigOption>> {
+    let config_id = request.config_id.clone();
+    let value = request.value.clone();
+    match connection.send_request(request).block_task().await {
+        Ok(response) => Some(response.config_options),
+        Err(error) => {
+            log::warn!("could not set {config_id} to {value:?}: {error}");
+            None
+        }
     }
 }
 
-fn model_choice(
+async fn change_setting(
+    connection: &v1::ConnectionTo<Agent>,
+    request: acp::SetSessionConfigOptionRequest,
+) -> Option<BTreeMap<SettingKind, SessionSetting>> {
+    let options = set_config_option(connection, request).await?;
+    Some(session_settings(&options))
+}
+
+fn setting_choice(
     options: &[acp::SessionConfigOption],
+    kind: SettingKind,
     requested: &str,
-) -> Option<(acp::SessionConfigId, acp::SessionConfigValueId)> {
-    let option = options.iter().find(|option| {
-        option.category == Some(acp::SessionConfigOptionCategory::Model)
-            || &*option.id.0 == MODEL_CONFIG_ID
-    })?;
-    let acp::SessionConfigKind::Select(select) = &option.kind else {
-        return None;
-    };
-    let values: Vec<&acp::SessionConfigSelectOption> = match &select.options {
-        acp::SessionConfigSelectOptions::Ungrouped(values) => values.iter().collect(),
-        acp::SessionConfigSelectOptions::Grouped(groups) => {
-            groups.iter().flat_map(|group| &group.options).collect()
-        }
-        _ => Vec::new(),
-    };
+) -> Option<(String, String)> {
+    let setting = session_settings(options).remove(&kind)?;
     let same = |text: &str| text.eq_ignore_ascii_case(requested);
     let has_word = |text: &str| text.split(|c: char| !c.is_ascii_alphanumeric()).any(same);
-    let value = values
+    let choice = setting
+        .choices
         .iter()
-        .find(|value| same(&value.value.0) || same(&value.name))
+        .find(|choice| same(&choice.value) || same(&choice.name))
         .or_else(|| {
-            values
+            setting
+                .choices
                 .iter()
-                .find(|value| has_word(&value.value.0) || has_word(&value.name))
+                .find(|choice| has_word(&choice.value) || has_word(&choice.name))
         })?;
-    Some((option.id.clone(), value.value.clone()))
+    Some((setting.config_id, choice.value.clone()))
 }
 
 pub(crate) async fn prompt(
@@ -871,6 +1000,7 @@ mod tests {
     enum Load {
         Unsupported,
         Works,
+        WorksWithoutSettings,
         Fails,
     }
 
@@ -899,6 +1029,46 @@ mod tests {
             .category(acp::SessionConfigOptionCategory::Model)
     }
 
+    fn effort_values(model: &str) -> Vec<acp::SessionConfigSelectOption> {
+        let mut values = vec![model_value("low", "Low"), model_value("high", "High")];
+        if model == "opus" {
+            values.push(model_value("max", "Max"));
+        }
+        values
+    }
+
+    fn config_options(model: &str, effort: &str) -> Vec<acp::SessionConfigOption> {
+        vec![
+            acp::SessionConfigOption::select("model", "Model", model.to_string(), model_values())
+                .category(acp::SessionConfigOptionCategory::Model),
+            acp::SessionConfigOption::select(
+                "effort",
+                "Effort",
+                effort.to_string(),
+                effort_values(model),
+            )
+            .category(acp::SessionConfigOptionCategory::ThoughtLevel),
+        ]
+    }
+
+    struct Chosen {
+        model: String,
+        effort: String,
+    }
+
+    impl Chosen {
+        fn options(&self) -> Vec<acp::SessionConfigOption> {
+            config_options(&self.model, &self.effort)
+        }
+
+        fn set(&mut self, config_id: &str, value: String) {
+            match config_id {
+                "model" => self.model = value,
+                _ => self.effort = value,
+            }
+        }
+    }
+
     fn prompt_text(request: &acp::PromptRequest) -> String {
         match request.prompt.first() {
             Some(acp::ContentBlock::Text(text)) => text.text.clone(),
@@ -911,6 +1081,15 @@ mod tests {
         let (reads, reads_rx) = mpsc::unbounded();
         let (configs, configs_rx) = mpsc::unbounded();
         let (prompts, prompts_rx) = mpsc::unbounded();
+        let chosen_settings = std::sync::Arc::new(std::sync::Mutex::new(Chosen {
+            model: "default".to_string(),
+            effort: "high".to_string(),
+        }));
+        let (new_settings, set_settings, load_settings) = (
+            chosen_settings.clone(),
+            chosen_settings.clone(),
+            chosen_settings,
+        );
         let agent = Agent
             .v1()
             .on_receive_request(
@@ -925,10 +1104,10 @@ mod tests {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async |_request: acp::NewSessionRequest, responder, _connection| {
+                async move |_request: acp::NewSessionRequest, responder, _connection| {
+                    let options = new_settings.lock().unwrap().options();
                     responder.respond(
-                        acp::NewSessionResponse::new("new-session")
-                            .config_options(vec![model_option()]),
+                        acp::NewSessionResponse::new("new-session").config_options(options),
                     )
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -940,10 +1119,13 @@ mod tests {
                         .as_value_id()
                         .map(ToString::to_string)
                         .unwrap_or_default();
+                    let options = {
+                        let mut chosen = set_settings.lock().unwrap();
+                        chosen.set(&request.config_id.0, value.clone());
+                        chosen.options()
+                    };
                     let _ = configs.unbounded_send((request.config_id.to_string(), value));
-                    responder.respond(acp::SetSessionConfigOptionResponse::new(vec![
-                        model_option(),
-                    ]))
+                    responder.respond(acp::SetSessionConfigOptionResponse::new(options))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -961,9 +1143,11 @@ mod tests {
                             "old history".into(),
                         )),
                     ))?;
-                    responder.respond(
-                        acp::LoadSessionResponse::new().config_options(vec![model_option()]),
-                    )
+                    if matches!(load, Load::WorksWithoutSettings) {
+                        return responder.respond(acp::LoadSessionResponse::new());
+                    }
+                    let options = load_settings.lock().unwrap().options();
+                    responder.respond(acp::LoadSessionResponse::new().config_options(options))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -1129,7 +1313,7 @@ mod tests {
             async |connection, events, mut incoming| {
                 let mut record = new_record();
                 let session_id =
-                    start_session(&connection, Path::new("/repo"), None, None, &events)
+                    start_session(&connection, Path::new("/repo"), None, None, None, &events)
                         .await
                         .unwrap();
                 record.session_id = Some(session_id.to_string());
@@ -1164,9 +1348,10 @@ mod tests {
             async |connection, events, mut incoming| {
                 let mut record = new_record();
                 let session_id =
-                    start_session(&connection, Path::new("/repo"), None, None, &events)
+                    start_session(&connection, Path::new("/repo"), None, None, None, &events)
                         .await
                         .unwrap();
+                drain(&mut incoming, &mut record);
                 let turn = prompt(&connection, session_id, "edit please".to_string());
                 futures::pin_mut!(turn);
                 let event = match select(turn.as_mut(), incoming.next()).await {
@@ -1206,6 +1391,7 @@ mod tests {
                     Path::new("/repo"),
                     Some("saved".to_string()),
                     None,
+                    None,
                     &events,
                 )
                 .await
@@ -1225,7 +1411,7 @@ mod tests {
         );
 
         assert_eq!(session_id, "saved");
-        assert_eq!(events, ["started", "update", "finished"]);
+        assert_eq!(events, ["started", "update", "finished", "update"]);
     }
 
     #[test]
@@ -1239,6 +1425,7 @@ mod tests {
                     &connection,
                     Path::new("/repo"),
                     Some("saved".to_string()),
+                    None,
                     None,
                     &events,
                 )
@@ -1263,6 +1450,7 @@ mod tests {
                     Path::new("/repo"),
                     Some("saved".to_string()),
                     None,
+                    None,
                     &events,
                 )
                 .await
@@ -1284,7 +1472,7 @@ mod tests {
             std::slice::from_ref(&wt.root),
             async move |connection, events, mut incoming| {
                 let session_id =
-                    start_session(&connection, Path::new("/repo"), None, None, &events)
+                    start_session(&connection, Path::new("/repo"), None, None, None, &events)
                         .await
                         .unwrap();
                 let text = format!("read {}", path.display());
@@ -1313,7 +1501,7 @@ mod tests {
                 let mut record = new_record();
                 record.status = ThreadStatus::Working;
                 let session_id =
-                    start_session(&connection, Path::new("/repo"), None, None, &events)
+                    start_session(&connection, Path::new("/repo"), None, None, None, &events)
                         .await
                         .unwrap();
                 let text = format!("read {}", outside.display());
@@ -1356,7 +1544,7 @@ mod tests {
             std::slice::from_ref(&wt.root),
             async move |connection, events, mut incoming| {
                 let session_id =
-                    start_session(&connection, Path::new("/repo"), None, None, &events)
+                    start_session(&connection, Path::new("/repo"), None, None, None, &events)
                         .await
                         .unwrap();
                 let text = format!("read {}", link.display());
@@ -1500,6 +1688,79 @@ mod tests {
         std::iter::from_fn(|| reports.configs.try_recv().ok()).collect()
     }
 
+    fn shown(record: &ThreadRecord, kind: SettingKind) -> (String, Vec<String>) {
+        let setting = &record.settings[&kind];
+        let values = setting
+            .choices
+            .iter()
+            .map(|choice| choice.value.clone())
+            .collect();
+        (setting.current.clone(), values)
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    fn started_thread(
+        resume: Option<&'static str>,
+        model: Option<&'static str>,
+        effort: Option<&'static str>,
+    ) -> (AgentThread, tempfile::TempDir, Reports) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut thread = thread_in(dir.path());
+        let (agent, reports) = fake_agent(Load::Works);
+        let events = run_with_agent(
+            agent,
+            &[PathBuf::from("/repo")],
+            async move |connection, events, mut incoming| {
+                start_session(
+                    &connection,
+                    Path::new("/repo"),
+                    resume.map(ToString::to_string),
+                    model,
+                    effort,
+                    &events,
+                )
+                .await
+                .unwrap();
+                std::iter::from_fn(|| incoming.try_recv().ok()).collect::<Vec<_>>()
+            },
+        );
+        for event in events {
+            thread.receive(event);
+        }
+        (thread, dir, reports)
+    }
+
+    #[test]
+    fn a_new_session_reports_its_model_and_effort_lists() {
+        let (thread, _dir, _reports) = started_thread(None, None, None);
+
+        assert_eq!(
+            shown(&thread.record, SettingKind::Model),
+            (
+                "default".to_string(),
+                strings(&["default", "opus", "sonnet[1m]", "claude-fable-5"])
+            )
+        );
+        assert_eq!(
+            shown(&thread.record, SettingKind::Effort),
+            ("high".to_string(), strings(&["low", "high"]))
+        );
+    }
+
+    #[test]
+    fn a_loaded_session_reports_the_lists_after_the_requested_model() {
+        let (thread, _dir, _reports) = started_thread(Some("saved"), Some("opus"), None);
+
+        assert_eq!(shown(&thread.record, SettingKind::Model).0, "opus");
+        assert_eq!(
+            shown(&thread.record, SettingKind::Effort),
+            ("high".to_string(), strings(&["low", "high", "max"]))
+        );
+    }
+
     #[test]
     fn a_new_session_gets_the_requested_model() {
         let (agent, mut reports) = fake_agent(Load::Unsupported);
@@ -1507,9 +1768,16 @@ mod tests {
             agent,
             &[PathBuf::from("/repo")],
             async |connection, events, _| {
-                start_session(&connection, Path::new("/repo"), None, Some("Opus"), &events)
-                    .await
-                    .unwrap();
+                start_session(
+                    &connection,
+                    Path::new("/repo"),
+                    None,
+                    Some("Opus"),
+                    None,
+                    &events,
+                )
+                .await
+                .unwrap();
             },
         );
 
@@ -1531,6 +1799,7 @@ mod tests {
                     Path::new("/repo"),
                     Some("saved".to_string()),
                     Some("fable"),
+                    None,
                     &events,
                 )
                 .await
@@ -1553,15 +1822,315 @@ mod tests {
             agent,
             &[PathBuf::from("/repo")],
             async |connection, events, _| {
-                start_session(&connection, Path::new("/repo"), None, Some("gpt"), &events)
-                    .await
-                    .unwrap()
-                    .to_string()
+                start_session(
+                    &connection,
+                    Path::new("/repo"),
+                    None,
+                    Some("gpt"),
+                    None,
+                    &events,
+                )
+                .await
+                .unwrap()
+                .to_string()
             },
         );
 
         assert_eq!(session_id, "new-session");
         assert!(configs_sent(&mut reports).is_empty());
+    }
+
+    #[test]
+    fn an_effort_the_agent_does_not_offer_is_skipped_and_the_session_starts() {
+        let (thread, _dir, mut reports) = started_thread(None, None, Some("max"));
+
+        assert!(configs_sent(&mut reports).is_empty());
+        assert_eq!(thread.record.settings[&SettingKind::Effort].current, "high");
+    }
+
+    #[test]
+    fn the_effort_is_set_after_the_model_that_offers_it() {
+        let (thread, _dir, mut reports) = started_thread(None, Some("opus"), Some("max"));
+
+        assert_eq!(
+            configs_sent(&mut reports),
+            [
+                ("model".to_string(), "opus".to_string()),
+                ("effort".to_string(), "max".to_string())
+            ]
+        );
+        assert_eq!(thread.record.settings[&SettingKind::Effort].current, "max");
+    }
+
+    fn with_live<T: 'static>(
+        mut thread: AgentThread,
+        act: impl AsyncFnOnce(&mut AgentThread) -> T + 'static,
+    ) -> (AgentThread, T, Reports) {
+        let (agent, reports) = fake_agent(Load::Unsupported);
+        let (thread, value) = run_with_agent(
+            agent,
+            &[PathBuf::from("/repo")],
+            async move |connection, events, _| {
+                let session_id =
+                    start_session(&connection, Path::new("/repo"), None, None, None, &events)
+                        .await
+                        .unwrap();
+                let process = GroupProcess::spawn(std::process::Command::new("cat")).unwrap();
+                thread.live = Some(Live {
+                    connection,
+                    session_id,
+                    process,
+                    _io: Task::ready(()),
+                });
+                let value = act(&mut thread).await;
+                thread.live = None;
+                (thread, value)
+            },
+        );
+        (thread, value, reports)
+    }
+
+    async fn pick(thread: &mut AgentThread, kind: SettingKind, value: &str) -> bool {
+        match thread.pick_setting(kind, value.to_string()) {
+            Pick::Accepted => true,
+            Pick::Held => false,
+            Pick::Ask(connection, request) => {
+                let answer = change_setting(&connection, *request).await;
+                thread.settle_setting(kind, value.to_string(), answer)
+            }
+        }
+    }
+
+    #[test]
+    fn picking_a_value_on_a_running_thread_sends_it_and_shows_it() {
+        let (thread, _dir, _) = started_thread(None, None, None);
+
+        let (thread, accepted, mut reports) =
+            with_live(thread, async |thread: &mut AgentThread| {
+                pick(thread, SettingKind::Effort, "low").await
+            });
+
+        assert!(accepted);
+        assert_eq!(thread.record.requested_effort.as_deref(), Some("low"));
+        assert_eq!(thread.record.settings[&SettingKind::Effort].current, "low");
+        assert_eq!(
+            configs_sent(&mut reports),
+            [("effort".to_string(), "low".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_pick_the_running_agent_refuses_is_not_requested_or_accepted() {
+        let (thread, _dir, _) = started_thread(None, None, None);
+
+        let (thread, (asked, accepted), _) = with_live(thread, async |thread: &mut AgentThread| {
+            let asked = matches!(
+                thread.pick_setting(SettingKind::Effort, "low".to_string()),
+                Pick::Ask(..)
+            ) && thread.record.requested_effort.is_none();
+            let accepted = thread.settle_setting(SettingKind::Effort, "low".to_string(), None);
+            (asked, accepted)
+        });
+
+        assert!(asked);
+        assert!(!accepted);
+        assert_eq!(thread.record.requested_effort, None);
+        assert_eq!(thread.record.settings[&SettingKind::Effort].current, "high");
+    }
+
+    #[test]
+    fn picking_another_model_on_a_running_thread_replaces_the_effort_list() {
+        let (thread, _dir, _) = started_thread(None, Some("opus"), None);
+        assert_eq!(
+            shown(&thread.record, SettingKind::Effort).1,
+            strings(&["low", "high", "max"])
+        );
+
+        let (thread, accepted, _) = with_live(thread, async |thread: &mut AgentThread| {
+            pick(thread, SettingKind::Model, "sonnet[1m]").await
+        });
+
+        assert!(accepted);
+        assert_eq!(shown(&thread.record, SettingKind::Model).0, "sonnet[1m]");
+        assert_eq!(
+            shown(&thread.record, SettingKind::Effort).1,
+            strings(&["low", "high"])
+        );
+    }
+
+    fn picked_while_starting(kind: SettingKind, value: &str) -> AgentThread {
+        let (mut thread, _dir, _) = started_thread(None, None, None);
+        thread.connecting = true;
+
+        assert!(matches!(
+            thread.pick_setting(kind, value.to_string()),
+            Pick::Held
+        ));
+        thread
+    }
+
+    #[test]
+    fn a_pick_while_the_agent_starts_is_held_and_not_yet_requested() {
+        let thread = picked_while_starting(SettingKind::Effort, "low");
+
+        assert_eq!(thread.record.requested_effort, None);
+        assert_eq!(thread.record.settings[&SettingKind::Effort].current, "low");
+        assert_eq!(
+            thread.held_picks,
+            BTreeMap::from([(SettingKind::Effort, "low".to_string())])
+        );
+    }
+
+    #[test]
+    fn a_pick_while_the_agent_starts_is_sent_once_the_session_is_up() {
+        let thread = picked_while_starting(SettingKind::Effort, "low");
+
+        let (thread, accepted, mut reports) =
+            with_live(thread, async |thread: &mut AgentThread| {
+                let mut accepted = Vec::new();
+                for (kind, value) in thread.finish_connecting() {
+                    accepted.push(pick(thread, kind, &value).await);
+                }
+                accepted
+            });
+
+        assert_eq!(accepted, [true]);
+        assert_eq!(
+            configs_sent(&mut reports),
+            [("effort".to_string(), "low".to_string())]
+        );
+        assert_eq!(thread.record.requested_effort.as_deref(), Some("low"));
+        assert_eq!(thread.record.settings[&SettingKind::Effort].current, "low");
+    }
+
+    #[test]
+    fn a_pick_while_the_agent_starts_that_it_refuses_is_not_requested_or_accepted() {
+        let thread = picked_while_starting(SettingKind::Effort, "low");
+
+        let (thread, accepted, _) = with_live(thread, async |thread: &mut AgentThread| {
+            let mut accepted = Vec::new();
+            for (kind, value) in thread.finish_connecting() {
+                let Pick::Ask(..) = thread.pick_setting(kind, value.clone()) else {
+                    panic!("expected the pick to be sent to the agent");
+                };
+                accepted.push(thread.settle_setting(kind, value, None));
+            }
+            accepted
+        });
+
+        assert_eq!(accepted, [false]);
+        assert_eq!(thread.record.requested_effort, None);
+    }
+
+    #[test]
+    fn a_pick_while_a_start_fails_is_kept_for_the_next_start() {
+        let mut thread = picked_while_starting(SettingKind::Effort, "low");
+
+        let held = thread.finish_connecting();
+        let accepted: Vec<bool> = held
+            .into_iter()
+            .map(|(kind, value)| matches!(thread.pick_setting(kind, value), Pick::Accepted))
+            .collect();
+
+        assert_eq!(accepted, [true]);
+        assert_eq!(thread.record.requested_effort.as_deref(), Some("low"));
+        assert!(thread.held_picks.is_empty());
+    }
+
+    fn picked_on_a_stopped_thread(
+        kind: SettingKind,
+        value: &str,
+    ) -> (ThreadRecord, Vec<(String, String)>) {
+        let (mut thread, _dir, _) = started_thread(None, None, None);
+
+        assert!(matches!(
+            thread.pick_setting(kind, value.to_string()),
+            Pick::Accepted
+        ));
+
+        let (agent, mut reports) = fake_agent(Load::Unsupported);
+        let record = thread.record.clone();
+        run_with_agent(
+            agent,
+            &[PathBuf::from("/repo")],
+            async move |connection, events, _| {
+                let (model, effort) = requested(&record);
+                start_session(
+                    &connection,
+                    Path::new("/repo"),
+                    None,
+                    model,
+                    effort,
+                    &events,
+                )
+                .await
+                .unwrap();
+            },
+        );
+        (thread.record, configs_sent(&mut reports))
+    }
+
+    #[test]
+    fn an_effort_picked_on_a_stopped_thread_is_kept_and_sent_at_the_next_start() {
+        let (record, sent) = picked_on_a_stopped_thread(SettingKind::Effort, "low");
+
+        assert_eq!(record.requested_effort.as_deref(), Some("low"));
+        assert_eq!(record.settings[&SettingKind::Effort].current, "low");
+        assert_eq!(sent, [("effort".to_string(), "low".to_string())]);
+    }
+
+    #[test]
+    fn a_model_picked_on_a_stopped_thread_is_kept_and_sent_at_the_next_start() {
+        let (record, sent) = picked_on_a_stopped_thread(SettingKind::Model, "opus");
+
+        assert_eq!(record.requested_model.as_deref(), Some("opus"));
+        assert_eq!(record.settings[&SettingKind::Model].current, "opus");
+        assert_eq!(sent, [("model".to_string(), "opus".to_string())]);
+    }
+
+    #[test]
+    fn a_pick_on_a_stopped_thread_without_that_setting_is_still_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut thread = thread_in(dir.path());
+
+        assert!(matches!(
+            thread.pick_setting(SettingKind::Model, "opus".to_string()),
+            Pick::Accepted
+        ));
+
+        assert_eq!(thread.record.requested_model.as_deref(), Some("opus"));
+        assert!(thread.record.settings.is_empty());
+    }
+
+    #[test]
+    fn a_resume_without_settings_keeps_the_last_known_lists() {
+        let (mut thread, _dir, _) = started_thread(None, None, None);
+        let known = thread.record.settings.clone();
+        let (agent, _reports) = fake_agent(Load::WorksWithoutSettings);
+
+        let events = run_with_agent(
+            agent,
+            &[PathBuf::from("/repo")],
+            async |connection, events, mut incoming| {
+                start_session(
+                    &connection,
+                    Path::new("/repo"),
+                    Some("saved".to_string()),
+                    None,
+                    None,
+                    &events,
+                )
+                .await
+                .unwrap();
+                std::iter::from_fn(|| incoming.try_recv().ok()).collect::<Vec<_>>()
+            },
+        );
+        for event in events {
+            thread.receive(event);
+        }
+
+        assert!(!known.is_empty());
+        assert_eq!(thread.record.settings, known);
     }
 
     #[test]
@@ -1577,7 +2146,7 @@ mod tests {
             ("gpt", None),
         ];
         for (requested, expected) in cases {
-            let chosen = model_choice(&options, requested);
+            let chosen = setting_choice(&options, SettingKind::Model, requested);
             assert_eq!(
                 chosen
                     .as_ref()
@@ -1598,7 +2167,7 @@ mod tests {
             .category(acp::SessionConfigOptionCategory::Mode);
 
         let chosen_id = |options: &[acp::SessionConfigOption]| {
-            model_choice(options, "opus").map(|(id, _)| id.to_string())
+            setting_choice(options, SettingKind::Model, "opus").map(|(id, _)| id)
         };
 
         assert_eq!(
@@ -1620,7 +2189,7 @@ mod tests {
             &roots,
             async move |connection, events, mut incoming| {
                 let session_id =
-                    start_session(&connection, Path::new("/repo"), None, None, &events)
+                    start_session(&connection, Path::new("/repo"), None, None, None, &events)
                         .await
                         .unwrap();
                 let text = format!("read {}", path.display());
@@ -1698,7 +2267,7 @@ mod tests {
             &[PathBuf::from("/repo")],
             async move |connection, events, _| {
                 let session_id =
-                    start_session(&connection, Path::new("/repo"), None, None, &events)
+                    start_session(&connection, Path::new("/repo"), None, None, None, &events)
                         .await
                         .unwrap();
                 prompt(&connection, session_id, text).await.unwrap();
@@ -1727,12 +2296,19 @@ mod tests {
                     Path::new("/repo"),
                     Some("saved".to_string()),
                     None,
+                    None,
                     &events,
                 )
                 .await
                 .unwrap();
-                let replayed: Vec<AgentEvent> =
-                    std::iter::from_fn(|| incoming.try_recv().ok()).collect();
+                let mut replayed = Vec::new();
+                while let Ok(event) = incoming.try_recv() {
+                    let finished = matches!(event, AgentEvent::ReplayFinished);
+                    replayed.push(event);
+                    if finished {
+                        break;
+                    }
+                }
                 let response = prompt(&connection, session_id, text).await;
                 let streamed: Vec<AgentEvent> =
                     std::iter::from_fn(|| incoming.try_recv().ok()).collect();

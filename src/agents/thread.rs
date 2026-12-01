@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use agent_client_protocol::v1::schema as acp;
@@ -8,6 +8,8 @@ use uuid::Uuid;
 use crate::model::{TaskId, unix_now};
 
 const MODEL_META_KEY: &str = "_claude/model";
+const MODEL_CONFIG_ID: &str = "model";
+const EFFORT_CONFIG_ID: &str = "effort";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ThreadId(pub Uuid);
@@ -46,15 +48,49 @@ pub struct ThreadRecord {
     pub extra_env: HashMap<String, String>,
     #[serde(default)]
     pub allowed_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub settings: BTreeMap<SettingKind, SessionSetting>,
+    #[serde(default)]
+    pub requested_effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadOptions {
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub env: HashMap<String, String>,
     pub first_prompt: Option<String>,
     pub title: Option<String>,
     pub allowed_paths: Vec<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingKind {
+    Model,
+    Effort,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SettingChoice {
+    pub value: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SessionSetting {
+    pub config_id: String,
+    pub current: String,
+    pub choices: Vec<SettingChoice>,
+}
+
+impl SessionSetting {
+    pub fn current_name(&self) -> &str {
+        self.choices
+            .iter()
+            .find(|choice| choice.value == self.current)
+            .map_or(&self.current, |choice| &choice.name)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +220,8 @@ impl ThreadRecord {
             requested_model: None,
             extra_env: HashMap::new(),
             allowed_paths: Vec::new(),
+            settings: BTreeMap::new(),
+            requested_effort: None,
         }
     }
 
@@ -315,7 +353,59 @@ pub fn apply_update(record: &mut ThreadRecord, update: acp::SessionUpdate) {
                 record.model = Some(model.to_string());
             }
         }
+        acp::SessionUpdate::ConfigOptionUpdate(update) => {
+            record.settings = session_settings(&update.config_options);
+        }
         _ => {}
+    }
+}
+
+pub fn session_settings(
+    options: &[acp::SessionConfigOption],
+) -> BTreeMap<SettingKind, SessionSetting> {
+    options
+        .iter()
+        .filter_map(|option| {
+            let kind = setting_kind(option)?;
+            let acp::SessionConfigKind::Select(select) = &option.kind else {
+                return None;
+            };
+            let choices = select_values(select)
+                .into_iter()
+                .map(|value| SettingChoice {
+                    value: value.value.to_string(),
+                    name: value.name.clone(),
+                })
+                .collect();
+            let setting = SessionSetting {
+                config_id: option.id.to_string(),
+                current: select.current_value.to_string(),
+                choices,
+            };
+            Some((kind, setting))
+        })
+        .collect()
+}
+
+fn setting_kind(option: &acp::SessionConfigOption) -> Option<SettingKind> {
+    match (&option.category, &*option.id.0) {
+        (Some(acp::SessionConfigOptionCategory::Model), _) | (_, MODEL_CONFIG_ID) => {
+            Some(SettingKind::Model)
+        }
+        (Some(acp::SessionConfigOptionCategory::ThoughtLevel), _) | (_, EFFORT_CONFIG_ID) => {
+            Some(SettingKind::Effort)
+        }
+        _ => None,
+    }
+}
+
+fn select_values(select: &acp::SessionConfigSelect) -> Vec<&acp::SessionConfigSelectOption> {
+    match &select.options {
+        acp::SessionConfigSelectOptions::Ungrouped(values) => values.iter().collect(),
+        acp::SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -450,6 +540,44 @@ mod tests {
             acp::PermissionOption::new("allow", "Allow once", acp::PermissionOptionKind::AllowOnce),
             acp::PermissionOption::new("reject", "Reject", acp::PermissionOptionKind::RejectOnce),
         ]
+    }
+
+    fn choice(value: &'static str, name: &str) -> acp::SessionConfigSelectOption {
+        acp::SessionConfigSelectOption::new(value, name)
+    }
+
+    fn setting(config_id: &str, current: &str, choices: &[(&str, &str)]) -> SessionSetting {
+        SessionSetting {
+            config_id: config_id.to_string(),
+            current: current.to_string(),
+            choices: choices
+                .iter()
+                .map(|(value, name)| SettingChoice {
+                    value: value.to_string(),
+                    name: name.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    fn model_option() -> acp::SessionConfigOption {
+        acp::SessionConfigOption::select(
+            "model",
+            "Model",
+            "opus",
+            vec![choice("default", "Default"), choice("opus", "Opus")],
+        )
+        .category(acp::SessionConfigOptionCategory::Model)
+    }
+
+    fn effort_option() -> acp::SessionConfigOption {
+        acp::SessionConfigOption::select(
+            "effort",
+            "Effort",
+            "high",
+            vec![choice("low", "Low"), choice("high", "High")],
+        )
+        .category(acp::SessionConfigOptionCategory::ThoughtLevel)
     }
 
     fn waiting_record() -> ThreadRecord {
@@ -650,6 +778,144 @@ mod tests {
         assert_eq!(loaded.requested_model, None);
         assert!(loaded.extra_env.is_empty());
         assert!(loaded.allowed_paths.is_empty());
+    }
+
+    #[test]
+    fn a_config_option_update_sets_the_model_and_effort_settings() {
+        let mut record = record();
+
+        apply_update(
+            &mut record,
+            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(vec![
+                model_option(),
+                effort_option(),
+            ])),
+        );
+
+        assert_eq!(
+            record.settings,
+            BTreeMap::from([
+                (
+                    SettingKind::Model,
+                    setting("model", "opus", &[("default", "Default"), ("opus", "Opus")])
+                ),
+                (
+                    SettingKind::Effort,
+                    setting("effort", "high", &[("low", "Low"), ("high", "High")])
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn settings_are_found_by_category_or_by_id() {
+        let by_category =
+            acp::SessionConfigOption::select("llm", "LLM", "opus", vec![choice("opus", "Opus")])
+                .category(acp::SessionConfigOptionCategory::Model);
+        let by_id =
+            acp::SessionConfigOption::select("effort", "Effort", "low", vec![choice("low", "Low")]);
+
+        let settings = session_settings(&[by_category, by_id]);
+
+        assert_eq!(
+            settings,
+            BTreeMap::from([
+                (
+                    SettingKind::Model,
+                    setting("llm", "opus", &[("opus", "Opus")])
+                ),
+                (
+                    SettingKind::Effort,
+                    setting("effort", "low", &[("low", "Low")])
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn settings_ignore_other_options_and_non_select_options() {
+        let mode = acp::SessionConfigOption::select(
+            "mode",
+            "Mode",
+            "default",
+            vec![choice("default", "Default")],
+        )
+        .category(acp::SessionConfigOptionCategory::Mode);
+        let ultracode = acp::SessionConfigOption::boolean("ultracode", "Ultracode", true);
+        let boolean_model = acp::SessionConfigOption::boolean("model", "Model", true);
+
+        assert!(session_settings(&[mode, ultracode, boolean_model]).is_empty());
+    }
+
+    #[test]
+    fn grouped_setting_choices_are_flattened() {
+        let grouped = acp::SessionConfigOption::select(
+            "model",
+            "Model",
+            "sonnet",
+            vec![
+                acp::SessionConfigSelectGroup::new("big", "Big", vec![choice("opus", "Opus")]),
+                acp::SessionConfigSelectGroup::new(
+                    "small",
+                    "Small",
+                    vec![choice("sonnet", "Sonnet")],
+                ),
+            ],
+        );
+
+        let settings = session_settings(&[grouped]);
+
+        assert_eq!(
+            settings.get(&SettingKind::Model),
+            Some(&setting(
+                "model",
+                "sonnet",
+                &[("opus", "Opus"), ("sonnet", "Sonnet")]
+            ))
+        );
+    }
+
+    #[test]
+    fn the_current_name_is_the_name_of_the_current_choice() {
+        let known = setting("effort", "high", &[("low", "Low"), ("high", "High")]);
+        let unknown = setting("effort", "max", &[("low", "Low")]);
+
+        assert_eq!(known.current_name(), "High");
+        assert_eq!(unknown.current_name(), "max");
+    }
+
+    #[test]
+    fn a_thread_with_session_settings_loads_them_back() {
+        let mut saved = record();
+        saved.requested_effort = Some("low".to_string());
+        saved.settings = BTreeMap::from([
+            (
+                SettingKind::Model,
+                setting("model", "opus", &[("default", "Default"), ("opus", "Opus")]),
+            ),
+            (
+                SettingKind::Effort,
+                setting("effort", "low", &[("low", "Low"), ("high", "High")]),
+            ),
+        ]);
+
+        let loaded: ThreadRecord =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+
+        assert_eq!(loaded, saved);
+    }
+
+    #[test]
+    fn a_thread_saved_before_session_settings_loads_without_them() {
+        let mut saved = serde_json::to_value(record()).unwrap();
+        let fields = saved.as_object_mut().unwrap();
+        fields.remove("settings");
+        fields.remove("requested_effort");
+
+        let loaded: ThreadRecord = serde_json::from_value(saved).unwrap();
+
+        assert!(loaded.settings.is_empty());
+        assert_eq!(loaded.requested_effort, None);
     }
 
     #[test]

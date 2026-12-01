@@ -1013,12 +1013,18 @@ impl AppView {
             move |window, cx| view.update(cx, |this, cx| this.confirm_update(window, cx)),
             cx,
         );
+        let picked = thread.clone();
         status_bar::render_status_bar(
             task,
             thread.as_ref().map(|thread| thread.read(cx).record()),
             hub.limits(),
             unix_now(),
             update,
+            move |kind, value, _, cx| {
+                if let Some(thread) = &picked {
+                    thread.update(cx, |thread, cx| thread.set_setting(kind, value, cx));
+                }
+            },
             cx,
         )
     }
