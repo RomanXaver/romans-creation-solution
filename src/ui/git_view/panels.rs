@@ -19,6 +19,8 @@ pub enum Panel {
     Stashes,
 }
 
+pub const GLOBAL_HINT: &str = "p pull  P push  f fetch";
+
 pub const PANELS: [Panel; 4] = [
     Panel::Files,
     Panel::Branches,
@@ -46,8 +48,8 @@ impl Panel {
     pub fn hint(self) -> &'static str {
         match self {
             Panel::Files => "space stage  a all  d discard  c commit  tab staged/unstaged",
-            Panel::Branches => "space checkout  n new branch",
-            Panel::Commits => "enter open diff",
+            Panel::Branches => "space checkout  n new  d delete  r rename  m merge",
+            Panel::Commits => "enter open diff  t revert",
             Panel::Stashes => "s stash  space apply  g pop  d drop",
         }
     }
@@ -106,12 +108,27 @@ pub fn file_row(file: &FileStatus, cx: &App) -> Row {
     }
 }
 
+fn branch_detail(branch: &Branch) -> String {
+    let Some(upstream) = &branch.upstream else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if branch.ahead > 0 {
+        parts.push(format!("\u{2191}{}", branch.ahead));
+    }
+    if branch.behind > 0 {
+        parts.push(format!("\u{2193}{}", branch.behind));
+    }
+    parts.push(upstream.clone());
+    parts.join(" ")
+}
+
 pub fn branch_row(branch: &Branch, cx: &App) -> Row {
     Row {
         badge: if branch.current { "*" } else { " " }.into(),
         badge_color: Some(cx.theme().success),
         label: branch.name.clone().into(),
-        detail: branch.upstream.clone().unwrap_or_default().into(),
+        detail: branch_detail(branch).into(),
     }
 }
 
@@ -241,4 +258,36 @@ fn render_row(row: &Row, cx: &App) -> AnyElement {
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn branch(upstream: Option<&str>, ahead: usize, behind: usize) -> Branch {
+        Branch {
+            name: "main".to_string(),
+            current: true,
+            upstream: upstream.map(str::to_string),
+            ahead,
+            behind,
+        }
+    }
+
+    #[test]
+    fn branch_detail_puts_ahead_and_behind_before_the_upstream() {
+        assert_eq!(
+            branch_detail(&branch(Some("origin/main"), 1, 2)),
+            "\u{2191}1 \u{2193}2 origin/main"
+        );
+        assert_eq!(
+            branch_detail(&branch(Some("origin/main"), 0, 3)),
+            "\u{2193}3 origin/main"
+        );
+        assert_eq!(
+            branch_detail(&branch(Some("origin/main"), 0, 0)),
+            "origin/main"
+        );
+        assert_eq!(branch_detail(&branch(None, 0, 0)), "");
+    }
 }

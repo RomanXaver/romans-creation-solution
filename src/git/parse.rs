@@ -24,6 +24,8 @@ pub struct Branch {
     pub name: String,
     pub current: bool,
     pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,13 +107,29 @@ pub fn parse_branches(out: &str) -> Vec<Branch> {
             let head = fields.next()?;
             let name = fields.next()?;
             let upstream = fields.next().filter(|upstream| !upstream.is_empty());
+            let (ahead, behind) = parse_track(fields.next().unwrap_or_default());
             Some(Branch {
                 name: name.to_string(),
                 current: head == "*",
                 upstream: upstream.map(str::to_string),
+                ahead,
+                behind,
             })
         })
         .collect()
+}
+
+fn parse_track(track: &str) -> (usize, usize) {
+    let mut ahead = 0;
+    let mut behind = 0;
+    for part in track.split(", ") {
+        match part.split_once(' ') {
+            Some(("ahead", count)) => ahead = count.parse().unwrap_or_default(),
+            Some(("behind", count)) => behind = count.parse().unwrap_or_default(),
+            _ => {}
+        }
+    }
+    (ahead, behind)
 }
 
 pub fn parse_log(out: &str) -> Vec<Commit> {
@@ -198,8 +216,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_branches_with_current_and_upstream() {
-        let out = "*\x1fmain\x1forigin/main\n \x1ffeat/x\x1f\n";
+    fn parses_branches_with_current_upstream_and_tracking() {
+        let out = "*\x1fmain\x1forigin/main\x1fahead 1, behind 2\n \x1ffeat/x\x1f\x1f\n \x1fold\x1forigin/old\x1fgone\n";
 
         assert_eq!(
             parse_branches(out),
@@ -208,14 +226,32 @@ mod tests {
                     name: "main".to_string(),
                     current: true,
                     upstream: Some("origin/main".to_string()),
+                    ahead: 1,
+                    behind: 2,
                 },
                 Branch {
                     name: "feat/x".to_string(),
                     current: false,
                     upstream: None,
+                    ahead: 0,
+                    behind: 0,
+                },
+                Branch {
+                    name: "old".to_string(),
+                    current: false,
+                    upstream: Some("origin/old".to_string()),
+                    ahead: 0,
+                    behind: 0,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_tracking_with_only_ahead_or_only_behind() {
+        assert_eq!(parse_track("ahead 3"), (3, 0));
+        assert_eq!(parse_track("behind 4"), (0, 4));
+        assert_eq!(parse_track(""), (0, 0));
     }
 
     #[test]

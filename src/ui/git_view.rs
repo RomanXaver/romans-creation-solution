@@ -12,16 +12,16 @@ use gpui_kit::{
     Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, px,
 };
 
-use self::panels::{PANELS, Panel, PanelView, render_panel};
+use self::panels::{GLOBAL_HINT, PANELS, Panel, PanelView, render_panel};
 use crate::actions::{
-    GitBack, GitBranches, GitCommit, GitCommits, GitDiscard, GitDown, GitFiles, GitNewBranch,
-    GitNextPanel, GitOpen, GitPop, GitPrevPanel, GitStageAll, GitStageToggle, GitStash, GitStashes,
-    GitSwitchSide, GitUp,
+    GitBack, GitBranches, GitCommit, GitCommits, GitDiscard, GitDown, GitFetch, GitFiles, GitMerge,
+    GitNewBranch, GitNextPanel, GitOpen, GitPop, GitPrevPanel, GitPull, GitPush, GitRename,
+    GitRevert, GitStageAll, GitStageToggle, GitStash, GitStashes, GitSwitchSide, GitUp,
 };
 use crate::agents::hub::{AgentHub, AgentHubEvent, TaskAgentStatus, turn_ended};
-use crate::git::Repo;
 use crate::git::parse::{Branch, Change, Commit, FileStatus, Stash};
 use crate::git::patch::{FilePatch, Side, parse_patch, staging_patch};
+use crate::git::{BranchDelete, Repo};
 use crate::model::TaskId;
 use crate::ui::dialogs::{TextPrompt, open_confirm_dialog, open_text_dialog};
 use crate::ui::diff_pane::DiffPane;
@@ -95,6 +95,13 @@ fn file_toggle(file: &FileStatus) -> FileToggle {
     } else {
         FileToggle::Stage
     }
+}
+
+struct Confirm {
+    title: String,
+    body: String,
+    action: &'static str,
+    failure: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,20 +355,51 @@ impl GitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_git_then(failure, op, |_, (), _, _| {}, window, cx);
+    }
+
+    fn run_git_then<T: Send + 'static>(
+        &mut self,
+        failure: &'static str,
+        op: impl FnOnce(&Repo) -> Result<T> + Send + 'static,
+        on_success: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.action = ActionState::Running;
         let repo = self.repo.clone();
         let job = cx.background_spawn(async move { op(&repo) });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if let Err(err) = result {
-                    this.report(log::Level::Warn, format!("{failure}: {err:#}"), window, cx);
+                match result {
+                    Ok(value) => on_success(this, value, window, cx),
+                    Err(err) => {
+                        this.report(log::Level::Warn, format!("{failure}: {err:#}"), window, cx)
+                    }
                 }
                 this.action = ActionState::Refreshing;
                 this.refresh(window, cx);
             });
         })
         .detach();
+    }
+
+    fn run_remote(
+        &mut self,
+        failure: &'static str,
+        done: &'static str,
+        op: impl FnOnce(&Repo) -> Result<()> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_git_then(
+            failure,
+            op,
+            move |_, (), window, cx| window.push_notification(Notification::info(done), cx),
+            window,
+            cx,
+        );
     }
 
     fn diff_focused(&self, window: &Window, cx: &App) -> bool {
@@ -594,8 +632,172 @@ impl GitView {
                     },
                 );
             }
-            Panel::Branches | Panel::Commits => {}
+            Panel::Branches => self.delete_branch(window, cx),
+            Panel::Commits => {}
         }
+    }
+
+    fn delete_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(branch) = self.selected_branch() else {
+            return;
+        };
+        if branch.current {
+            window.push_notification(Notification::info("Cannot delete the current branch"), cx);
+            return;
+        }
+        let name = branch.name.clone();
+        let view = cx.entity().downgrade();
+        open_confirm_dialog(
+            format!("Delete branch {name}?").into(),
+            "The local branch is deleted. The remote branch is not touched.",
+            "Delete",
+            window,
+            cx,
+            move |window, cx| {
+                let name = name.clone();
+                let _ = view.update(cx, |this, cx| {
+                    let target = name.clone();
+                    this.run_git_then(
+                        "Could not delete the branch",
+                        move |repo| repo.delete_branch(&target),
+                        move |this, outcome, window, cx| {
+                            if outcome == BranchDelete::NotMerged {
+                                this.confirm_force_delete(name, window, cx);
+                            }
+                        },
+                        window,
+                        cx,
+                    )
+                });
+            },
+        );
+    }
+
+    fn confirm_force_delete(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let confirm = Confirm {
+            title: format!("{name} is not fully merged. Delete anyway?"),
+            body: "Commits that are only on this branch are lost.".to_string(),
+            action: "Delete anyway",
+            failure: "Could not delete the branch",
+        };
+        self.confirm_git(
+            confirm,
+            move |repo| repo.force_delete_branch(&name),
+            window,
+            cx,
+        );
+    }
+
+    fn rename_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel != Panel::Branches {
+            return;
+        }
+        let Some(old) = self.selected_branch().map(|branch| branch.name.clone()) else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        let prompt = TextPrompt {
+            title: "Rename branch",
+            placeholder: "New branch name",
+            action: "Rename branch",
+        };
+        open_text_dialog(prompt, window, cx, move |new, window, cx| {
+            let old = old.clone();
+            let _ = view.update(cx, |this, cx| {
+                this.run_git(
+                    "Could not rename the branch",
+                    move |repo| repo.rename_branch(&old, &new),
+                    window,
+                    cx,
+                )
+            });
+        });
+    }
+
+    fn merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel != Panel::Branches {
+            return;
+        }
+        let Some(branch) = self.selected_branch() else {
+            return;
+        };
+        if branch.current {
+            window.push_notification(Notification::info("Cannot merge a branch into itself"), cx);
+            return;
+        }
+        let name = branch.name.clone();
+        let current = self
+            .data
+            .branches
+            .iter()
+            .find(|branch| branch.current)
+            .map_or("HEAD", |branch| branch.name.as_str());
+        let confirm = Confirm {
+            title: format!("Merge {name} into {current}?"),
+            body: "Conflicts are left in the working tree for you to resolve.".to_string(),
+            action: "Merge",
+            failure: "Could not merge the branch",
+        };
+        self.confirm_git(confirm, move |repo| repo.merge(&name), window, cx);
+    }
+
+    fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel != Panel::Commits {
+            return;
+        }
+        let Some(commit) = self.selected_commit().cloned() else {
+            return;
+        };
+        let confirm = Confirm {
+            title: format!("Revert {}?", commit.short),
+            body: format!(
+                "A new commit undoes \u{201c}{}\u{201d}. A merge commit is reverted against its first parent.",
+                commit.subject
+            ),
+            action: "Revert",
+            failure: "Could not revert the commit",
+        };
+        self.confirm_git(confirm, move |repo| repo.revert(&commit.hash), window, cx);
+    }
+
+    fn confirm_git(
+        &mut self,
+        confirm: Confirm,
+        op: impl Fn(&Repo) -> Result<()> + Clone + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        let failure = confirm.failure;
+        open_confirm_dialog(
+            confirm.title.into(),
+            confirm.body,
+            confirm.action,
+            window,
+            cx,
+            move |window, cx| {
+                let op = op.clone();
+                let _ = view.update(cx, |this, cx| this.run_git(failure, op, window, cx));
+            },
+        );
+    }
+
+    fn pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_remote("Could not pull", "Pulled", |repo| repo.pull(), window, cx);
+    }
+
+    fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_remote("Could not push", "Pushed", |repo| repo.push(), window, cx);
+    }
+
+    fn fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_remote(
+            "Could not fetch",
+            "Fetched",
+            |repo| repo.fetch(),
+            window,
+            cx,
+        );
     }
 
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -746,13 +948,14 @@ impl Render for GitView {
                 cx,
             )
         });
-        let hint = div()
+        let hint = v_flex()
             .flex_none()
             .px_3()
             .py_2()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(self.panel.hint());
+            .child(self.panel.hint())
+            .child(GLOBAL_HINT);
         let diff_header = h_flex()
             .flex_none()
             .h_8()
@@ -806,6 +1009,12 @@ fn wire_actions(root: Div, cx: &Context<GitView>) -> Div {
         .on_action(when_idle::<GitNewBranch>(cx, GitView::new_branch))
         .on_action(when_idle::<GitStash>(cx, GitView::stash))
         .on_action(when_idle::<GitPop>(cx, GitView::pop))
+        .on_action(when_idle::<GitPull>(cx, GitView::pull))
+        .on_action(when_idle::<GitPush>(cx, GitView::push))
+        .on_action(when_idle::<GitFetch>(cx, GitView::fetch))
+        .on_action(when_idle::<GitRename>(cx, GitView::rename_branch))
+        .on_action(when_idle::<GitMerge>(cx, GitView::merge))
+        .on_action(when_idle::<GitRevert>(cx, GitView::revert))
         .on_action(cx.listener(|this, _: &GitOpen, window, cx| this.open_diff(window, cx)))
         .on_action(cx.listener(|this, _: &GitBack, window, cx| this.back(window, cx)))
         .on_action(cx.listener(|this, _: &GitSwitchSide, window, cx| this.switch_side(window, cx)))

@@ -15,11 +15,18 @@ use self::parse::{
 };
 
 const STASH_REF: &str = "stash@{";
+const NOT_MERGED: &str = "is not fully merged";
 const PLAIN_DIFF: [&str; 2] = ["--no-color", "--no-ext-diff"];
 const NON_INTERACTIVE_ENV: [(&str, &str); 2] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchDelete {
+    Deleted,
+    NotMerged,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
@@ -59,35 +66,7 @@ impl Repo {
         ok_codes: &[i32],
         stdin: Option<&str>,
     ) -> Result<Vec<u8>> {
-        let mut command = self.command(args);
-        command
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().context("run git")?;
-        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(input.as_bytes()).context("write to git")?;
-        }
-        let output = child.wait_with_output().context("run git")?;
-        if !output
-            .status
-            .code()
-            .is_some_and(|code| ok_codes.contains(&code))
-        {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let reason = if stderr.trim().is_empty() {
-                stdout.trim()
-            } else {
-                stderr.trim()
-            };
-            bail!("git {} failed: {reason}", args[0]);
-        }
-        Ok(output.stdout)
+        execute(self.command(args), args, ok_codes, stdin)
     }
 
     pub(crate) fn git(&self, args: &[&str]) -> Result<String> {
@@ -200,7 +179,7 @@ impl Repo {
     pub fn branches(&self) -> Result<Vec<Branch>> {
         let out = self.git(&[
             "for-each-ref",
-            "--format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)",
+            "--format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)%1f%(upstream:track,nobracket)",
             "refs/heads",
         ])?;
         Ok(parse_branches(&out))
@@ -212,6 +191,70 @@ impl Repo {
 
     pub fn create_branch(&self, name: &str) -> Result<()> {
         self.git(&["switch", "-c", name]).map(drop)
+    }
+
+    pub fn delete_branch(&self, name: &str) -> Result<BranchDelete> {
+        let args = ["branch", "-d", name];
+        let mut command = self.command(&args);
+        command.env("LC_ALL", "C");
+        match execute(command, &args, &[0], None) {
+            Ok(_) => Ok(BranchDelete::Deleted),
+            Err(err) if err.to_string().contains(NOT_MERGED) => Ok(BranchDelete::NotMerged),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn force_delete_branch(&self, name: &str) -> Result<()> {
+        self.git(&["branch", "-D", name]).map(drop)
+    }
+
+    pub fn rename_branch(&self, old: &str, new: &str) -> Result<()> {
+        self.git(&["branch", "-m", "--", old, new]).map(drop)
+    }
+
+    pub fn merge(&self, branch: &str) -> Result<()> {
+        self.git(&["merge", "--no-edit", branch]).map(drop)
+    }
+
+    pub fn revert(&self, hash: &str) -> Result<()> {
+        let parents = self.git(&["rev-list", "--parents", "-n1", hash])?;
+        let mut args = vec!["revert", "--no-edit"];
+        if parents.split_whitespace().count() > 2 {
+            args.extend(["-m", "1"]);
+        }
+        args.push(hash);
+        self.git(&args).map(drop)
+    }
+
+    pub fn pull(&self) -> Result<()> {
+        self.git(&["pull", "--no-edit"]).map(drop)
+    }
+
+    pub fn push(&self) -> Result<()> {
+        if self.has_upstream() {
+            return self.git(&["push"]).map(drop);
+        }
+        let remote = self.push_remote()?;
+        self.git(&["push", "-u", &remote, "HEAD"]).map(drop)
+    }
+
+    pub fn fetch(&self) -> Result<()> {
+        self.git(&["fetch", "--all", "--prune"]).map(drop)
+    }
+
+    fn has_upstream(&self) -> bool {
+        self.git(&["rev-parse", "--verify", "-q", "@{upstream}"])
+            .is_ok()
+    }
+
+    fn push_remote(&self) -> Result<String> {
+        let remotes = self.git(&["remote"])?;
+        let name = remotes
+            .lines()
+            .find(|name| *name == "origin")
+            .or_else(|| remotes.lines().next())
+            .context("the repository has no remote")?;
+        Ok(name.to_string())
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<Commit>> {
@@ -261,6 +304,42 @@ impl Repo {
         let show = ["stash", "show", "-p", "--include-untracked"];
         self.git(&[&show[..], &PLAIN_DIFF, &[&stash]].concat())
     }
+}
+
+fn execute(
+    mut command: Command,
+    args: &[&str],
+    ok_codes: &[i32],
+    stdin: Option<&str>,
+) -> Result<Vec<u8>> {
+    command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("run git")?;
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        pipe.write_all(input.as_bytes()).context("write to git")?;
+    }
+    let output = child.wait_with_output().context("run git")?;
+    if !output
+        .status
+        .code()
+        .is_some_and(|code| ok_codes.contains(&code))
+    {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let reason = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        bail!("git {} failed: {reason}", args[0]);
+    }
+    Ok(output.stdout)
 }
 
 fn stash_ref(index: usize) -> String {
@@ -778,6 +857,211 @@ mod tests {
         assert!(diff.contains("+++ b/local.txt"), "{diff}");
         assert!(diff.contains("+++ b/a.txt"), "{diff}");
         assert!(!diff.contains("upstream.txt"), "{diff}");
+    }
+
+    fn branch_names(repo: &Repo) -> Vec<String> {
+        repo.branches()
+            .unwrap()
+            .into_iter()
+            .map(|branch| branch.name)
+            .collect()
+    }
+
+    fn commit_in_clone(r: &crate::git::remote_fixture::Remote, file: &str) {
+        r.write(file, file);
+        run(&r.clone, &["add", "-A"]);
+        run(&r.clone, &["commit", "-q", "-m", file]);
+    }
+
+    #[test]
+    fn branches_report_ahead_and_behind_their_upstream() {
+        let r = crate::git::remote_fixture::remote();
+        r.push_commit("upstream.txt", "theirs\n");
+        commit_in_clone(&r, "local.txt");
+        run(&r.clone, &["fetch", "-q"]);
+
+        let main = Repo::new(r.clone.clone()).branches().unwrap().remove(0);
+
+        assert_eq!((main.ahead, main.behind), (1, 1));
+    }
+
+    #[test]
+    fn delete_branch_removes_a_merged_branch() {
+        let f = fixture();
+        f.git(&["branch", "feat"]);
+
+        assert_eq!(f.repo.delete_branch("feat").unwrap(), BranchDelete::Deleted);
+        assert_eq!(branch_names(&f.repo), ["main"]);
+    }
+
+    #[test]
+    fn delete_branch_reports_an_unmerged_branch_and_force_deletes_it() {
+        let f = fixture();
+        f.repo.create_branch("feat").unwrap();
+        f.write("b.txt", "b\n");
+        f.commit_all("feat work");
+        f.repo.checkout("main").unwrap();
+
+        assert_eq!(
+            f.repo.delete_branch("feat").unwrap(),
+            BranchDelete::NotMerged
+        );
+        assert_eq!(branch_names(&f.repo), ["feat", "main"]);
+
+        f.repo.force_delete_branch("feat").unwrap();
+        assert_eq!(branch_names(&f.repo), ["main"]);
+    }
+
+    #[test]
+    fn delete_branch_passes_on_other_errors() {
+        let f = fixture();
+
+        assert!(f.repo.delete_branch("missing").is_err());
+    }
+
+    #[test]
+    fn rename_branch_renames_the_current_branch() {
+        let f = fixture();
+
+        f.repo.rename_branch("main", "trunk").unwrap();
+
+        assert_eq!(branch_names(&f.repo), ["trunk"]);
+    }
+
+    #[test]
+    fn rename_branch_treats_a_dashed_name_as_a_name_not_an_option() {
+        let f = fixture();
+        f.repo.create_branch("feat").unwrap();
+
+        assert!(f.repo.rename_branch("main", "--force").is_err());
+
+        assert_eq!(branch_names(&f.repo), ["feat", "main"]);
+    }
+
+    #[test]
+    fn merge_brings_the_branch_commits_into_the_current_branch() {
+        let f = fixture();
+        f.repo.create_branch("feat").unwrap();
+        f.write("b.txt", "b\n");
+        f.commit_all("feat work");
+        f.repo.checkout("main").unwrap();
+        f.write("c.txt", "c\n");
+        f.commit_all("main work");
+
+        f.repo.merge("feat").unwrap();
+
+        assert_eq!(f.read("b.txt"), "b\n");
+        assert_eq!(f.git(&["branch", "--show-current"]).trim(), "main");
+        let parents = f.git(&["rev-list", "--parents", "-n1", "HEAD"]);
+        assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+    }
+
+    #[test]
+    fn revert_undoes_a_commit_with_a_new_commit() {
+        let f = fixture();
+        f.write("a.txt", "second\n");
+        f.commit_all("second");
+        let hash = f.repo.log(1).unwrap()[0].hash.clone();
+
+        f.repo.revert(&hash).unwrap();
+
+        assert_eq!(f.read("a.txt"), TEN);
+        assert_eq!(f.repo.log(1).unwrap()[0].subject, "Revert \"second\"");
+    }
+
+    #[test]
+    fn revert_of_a_merge_commit_undoes_the_merged_branch() {
+        let f = fixture();
+        f.repo.create_branch("feat").unwrap();
+        f.write("b.txt", "b\n");
+        f.commit_all("feat work");
+        f.repo.checkout("main").unwrap();
+        f.git(&["merge", "-q", "--no-ff", "--no-edit", "feat"]);
+        let merge = f.repo.log(1).unwrap()[0].hash.clone();
+
+        f.repo.revert(&merge).unwrap();
+
+        assert!(!f.dir.join("b.txt").exists());
+        assert_eq!(f.read("a.txt"), TEN);
+    }
+
+    #[test]
+    fn pull_brings_in_a_remote_commit() {
+        let r = crate::git::remote_fixture::remote();
+        r.push_commit("upstream.txt", "theirs\n");
+
+        Repo::new(r.clone.clone()).pull().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(r.clone.join("upstream.txt")).unwrap(),
+            "theirs\n"
+        );
+    }
+
+    #[test]
+    fn push_sends_commits_to_the_existing_upstream() {
+        let r = crate::git::remote_fixture::remote();
+        commit_in_clone(&r, "local.txt");
+
+        Repo::new(r.clone.clone()).push().unwrap();
+
+        assert_eq!(r.origin_subjects()[0], "local.txt");
+    }
+
+    #[test]
+    fn push_sets_the_upstream_of_a_new_branch() {
+        let r = crate::git::remote_fixture::remote();
+        let repo = Repo::new(r.clone.clone());
+        repo.create_branch("feat").unwrap();
+        commit_in_clone(&r, "feat.txt");
+
+        repo.push().unwrap();
+
+        assert_eq!(
+            run(&r.origin, &["log", "-1", "--format=%s", "feat"]).trim(),
+            "feat.txt"
+        );
+        let feat = repo.branches().unwrap().into_iter().find(|b| b.current);
+        assert_eq!(feat.unwrap().upstream.as_deref(), Some("origin/feat"));
+    }
+
+    #[test]
+    fn push_uses_the_first_remote_when_there_is_no_origin() {
+        let r = crate::git::remote_fixture::remote();
+        let repo = Repo::new(r.clone.clone());
+        run(&r.clone, &["remote", "rename", "origin", "backup"]);
+        repo.create_branch("feat").unwrap();
+
+        repo.push().unwrap();
+
+        let feat = repo.branches().unwrap().into_iter().find(|b| b.current);
+        assert_eq!(feat.unwrap().upstream.as_deref(), Some("backup/feat"));
+    }
+
+    #[test]
+    fn push_without_a_remote_fails() {
+        let f = fixture();
+
+        let error = f.repo.push().unwrap_err();
+
+        assert!(error.to_string().contains("no remote"), "{error}");
+    }
+
+    #[test]
+    fn fetch_updates_remote_branches_and_prunes_deleted_ones() {
+        let r = crate::git::remote_fixture::remote();
+        let repo = Repo::new(r.clone.clone());
+        let head = r.push_ref("refs/heads/feat", "feat.txt");
+
+        repo.fetch().unwrap();
+        assert_eq!(run(&r.clone, &["rev-parse", "origin/feat"]), head);
+
+        run(&r.origin, &["branch", "-D", "feat"]);
+        repo.fetch().unwrap();
+        assert_eq!(
+            run(&r.clone, &["for-each-ref", "refs/remotes/origin/feat"]),
+            ""
+        );
     }
 
     #[test]
