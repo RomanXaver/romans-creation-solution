@@ -19,7 +19,8 @@
             "labels": {
               "nodes": [
                 {
-                  "name": "documentation"
+                  "name": "documentation",
+                  "color": "0075ca"
                 }
               ]
             },
@@ -70,7 +71,8 @@
             "labels": {
               "nodes": [
                 {
-                  "name": "enhancement"
+                  "name": "enhancement",
+                  "color": "a2eeef"
                 }
               ]
             },
@@ -112,7 +114,8 @@
             "labels": {
               "nodes": [
                 {
-                  "name": "enhancement"
+                  "name": "enhancement",
+                  "color": "a2eeef"
                 }
               ]
             },
@@ -150,10 +153,12 @@
             "labels": {
               "nodes": [
                 {
-                  "name": "enhancement"
+                  "name": "enhancement",
+                  "color": "a2eeef"
                 },
                 {
-                  "name": "support"
+                  "name": "support",
+                  "color": "FBCA04"
                 }
               ]
             },
@@ -195,7 +200,8 @@
             "labels": {
               "nodes": [
                 {
-                  "name": "enhancement"
+                  "name": "enhancement",
+                  "color": "a2eeef"
                 }
               ]
             },

@@ -6,7 +6,14 @@
     "state": "closed",
     "closed_at": "2026-08-27T12:08:12.860+02:00",
     "labels": [
-      "workflow::in review"
+      {
+        "id": 103,
+        "name": "workflow::in review",
+        "color": "#428BCA",
+        "description": null,
+        "description_html": "",
+        "text_color": "#FFFFFF"
+      }
     ],
     "assignees": [],
     "web_url": "https://gitlab.example.com/acme/shop/-/issues/46"
@@ -18,7 +25,14 @@
     "state": "closed",
     "closed_at": "2026-06-16T09:50:17.535+02:00",
     "labels": [
-      "workflow::in review"
+      {
+        "id": 103,
+        "name": "workflow::in review",
+        "color": "#428BCA",
+        "description": null,
+        "description_html": "",
+        "text_color": "#FFFFFF"
+      }
     ],
     "assignees": [
       {
@@ -34,7 +48,14 @@
     "state": "closed",
     "closed_at": "2026-08-27T15:48:43.111+02:00",
     "labels": [
-      "workflow::in review"
+      {
+        "id": 103,
+        "name": "workflow::in review",
+        "color": "#428BCA",
+        "description": null,
+        "description_html": "",
+        "text_color": "#FFFFFF"
+      }
     ],
     "assignees": [],
     "web_url": "https://gitlab.example.com/acme/shop/-/issues/42"

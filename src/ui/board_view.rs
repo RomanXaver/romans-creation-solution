@@ -6,12 +6,15 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 
 use crate::paths;
-use crate::provider::{self, BoardSetup, Column, Issue, IssueDetail, cache};
+use crate::provider::{
+    self, BoardSetup, Column, Issue, IssueDetail, Label, cache, fill_label_colors,
+};
+use crate::theme::black_or_white_on;
 use crate::ui::{Glow as _, dialogs, error_banner, muted, show_error};
 
 const ISSUES_KEY: &str = "issues";
@@ -172,7 +175,11 @@ impl BoardView {
                     return;
                 }
                 match result {
-                    Ok(detail) => {
+                    Ok(mut detail) => {
+                        if let Some(listed) = this.issues.iter().find(|issue| issue.id == id) {
+                            detail.issue.labels =
+                                fill_label_colors(detail.issue.labels, &listed.labels);
+                        }
                         this.detail = Some(detail);
                         cx.notify();
                     }
@@ -217,6 +224,7 @@ impl BoardView {
                     .child(format!("#{id}")),
             )
             .child(div().text_sm().child(issue.title.clone()))
+            .children(label_chips(&issue.labels, cx))
             .when(!issue.assignees.is_empty(), |this| {
                 this.child(
                     div()
@@ -319,17 +327,22 @@ impl BoardView {
                         .child(format!("Assigned to {}", issue.assignees.join(", "))),
                 )
             })
+            .children(label_chips(&issue.labels, cx))
             .child(
-                h_flex().child(
-                    Button::new("start-task")
-                        .label("Start task")
-                        .small()
-                        .primary()
-                        .glow(cx)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(BoardEvent::StartTask(start.clone()))
-                        })),
-                ),
+                h_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("start-task")
+                            .label("Start task")
+                            .small()
+                            .primary()
+                            .glow(cx)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(BoardEvent::StartTask(start.clone()))
+                            })),
+                    ),
             );
         let description = if issue.body.trim().is_empty() {
             muted("No description", cx)
@@ -369,6 +382,46 @@ fn heading(text: &'static str, cx: &App) -> AnyElement {
         .font_weight(FontWeight::MEDIUM)
         .text_color(cx.theme().muted_foreground)
         .child(text)
+        .into_any_element()
+}
+
+fn label_chips(labels: &[Label], cx: &App) -> Option<AnyElement> {
+    let chips: Vec<AnyElement> = labels
+        .iter()
+        .filter(|label| !label.is_workflow())
+        .map(|label| label_chip(label, cx))
+        .collect();
+    if chips.is_empty() {
+        return None;
+    }
+    Some(
+        h_flex()
+            .flex_wrap()
+            .gap_1()
+            .children(chips)
+            .into_any_element(),
+    )
+}
+
+fn label_chip(label: &Label, cx: &App) -> AnyElement {
+    let chip = div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(cx.theme().radius)
+        .text_xs()
+        .child(label.name.clone());
+    let Some(color) = label
+        .color
+        .as_deref()
+        .and_then(|color| Rgba::try_from(color).ok())
+    else {
+        return chip
+            .bg(cx.theme().muted)
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element();
+    };
+    chip.bg(color)
+        .text_color(black_or_white_on(color))
         .into_any_element()
 }
 

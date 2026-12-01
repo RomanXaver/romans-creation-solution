@@ -73,13 +73,25 @@ pub struct Comment {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Label {
+    pub name: String,
+    pub color: Option<String>,
+}
+
+impl Label {
+    pub fn is_workflow(&self) -> bool {
+        self.name.starts_with(GITLAB_WORKFLOW_SCOPE)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Issue {
     pub id: u64,
     pub title: String,
     pub body: String,
     pub column: Column,
     pub assignees: Vec<String>,
-    pub labels: Vec<String>,
+    pub labels: Vec<Label>,
     pub url: String,
 }
 
@@ -286,13 +298,42 @@ pub fn merged_task_branches(
         .collect()
 }
 
-pub fn column_from_gitlab_labels(labels: &[String], closed: bool) -> Column {
+pub fn normalize_color(raw: &str) -> Option<String> {
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = match hex.len() {
+        6 => hex.to_string(),
+        3 => hex.chars().flat_map(|c| [c, c]).collect(),
+        _ => return None,
+    };
+    Some(format!("#{}", hex.to_ascii_lowercase()))
+}
+
+pub fn fill_label_colors(labels: Vec<Label>, known: &[Label]) -> Vec<Label> {
+    labels
+        .into_iter()
+        .map(|label| {
+            if label.color.is_some() {
+                return label;
+            }
+            let color = known
+                .iter()
+                .find(|other| other.name == label.name)
+                .and_then(|other| other.color.clone());
+            Label { color, ..label }
+        })
+        .collect()
+}
+
+pub fn column_from_gitlab_labels(labels: &[Label], closed: bool) -> Column {
     if closed {
         return Column::Done;
     }
     labels
         .iter()
-        .filter_map(|label| label.strip_prefix(GITLAB_WORKFLOW_SCOPE))
+        .filter_map(|label| label.name.strip_prefix(GITLAB_WORKFLOW_SCOPE))
         .find_map(Column::from_title)
         .unwrap_or(Column::Todo)
 }
@@ -427,6 +468,62 @@ mod tests {
 
     fn labels(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn named(names: &[&str]) -> Vec<Label> {
+        names
+            .iter()
+            .map(|name| Label {
+                name: name.to_string(),
+                color: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn label_colors_are_normalized_to_lowercase_hash_rrggbb() {
+        assert_eq!(normalize_color("#DC143C").as_deref(), Some("#dc143c"));
+        assert_eq!(normalize_color("a2eeef").as_deref(), Some("#a2eeef"));
+        assert_eq!(normalize_color("#FfF").as_deref(), Some("#ffffff"));
+    }
+
+    #[test]
+    fn colors_that_are_not_hex_give_no_color() {
+        for raw in ["", "#", "red", "#12345", "#12345g", "#dc143c80"] {
+            assert_eq!(normalize_color(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn labels_without_color_take_the_color_of_the_same_named_known_label() {
+        let colored = |name: &str, color: &str| Label {
+            name: name.to_string(),
+            color: Some(color.to_string()),
+        };
+        let known = [colored("web", "#0052cc"), colored("api", "#fbca04")];
+        let labels = vec![
+            named(&["web"]).remove(0),
+            colored("api", "#dc143c"),
+            named(&["bot"]).remove(0),
+        ];
+
+        assert_eq!(
+            fill_label_colors(labels, &known),
+            [
+                colored("web", "#0052cc"),
+                colored("api", "#dc143c"),
+                named(&["bot"]).remove(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_workflow_scoped_labels_count_as_workflow() {
+        let workflow: Vec<bool> = named(&["workflow::todo", "web", "Workflow", "workflow:x"])
+            .iter()
+            .map(Label::is_workflow)
+            .collect();
+        assert_eq!(workflow, [true, false, false, false]);
     }
 
     #[test]
@@ -610,21 +707,21 @@ mod tests {
 
     #[test]
     fn a_workflow_label_picks_the_gitlab_column() {
-        let column = column_from_gitlab_labels(&labels(&["Bug", "workflow::in review"]), false);
+        let column = column_from_gitlab_labels(&named(&["Bug", "workflow::in review"]), false);
         assert_eq!(column, Column::InReview);
     }
 
     #[test]
     fn an_open_gitlab_issue_without_workflow_label_is_todo() {
         assert_eq!(
-            column_from_gitlab_labels(&labels(&["Bug"]), false),
+            column_from_gitlab_labels(&named(&["Bug"]), false),
             Column::Todo
         );
     }
 
     #[test]
     fn a_closed_gitlab_issue_is_done_whatever_its_label() {
-        let column = column_from_gitlab_labels(&labels(&["workflow::in progress"]), true);
+        let column = column_from_gitlab_labels(&named(&["workflow::in progress"]), true);
         assert_eq!(column, Column::Done);
     }
 

@@ -23,7 +23,7 @@ impl LimitWindow {
     pub fn label(self) -> &'static str {
         match self {
             Self::FiveHour => "5h",
-            Self::SevenDay => "7d",
+            Self::SevenDay => "week",
             Self::SevenDayOpus => "7d opus",
             Self::SevenDaySonnet => "7d sonnet",
             Self::Other => "limit",
@@ -90,21 +90,75 @@ pub fn reported_limit(update: &acp::SessionUpdate, now: u64) -> Option<RateLimit
     })
 }
 
-pub fn load_limit(path: &Path) -> Option<RateLimit> {
-    let text = match read_optional(path) {
-        Ok(text) => text?,
-        Err(error) => {
-            log::warn!("could not read the usage limit: {error:#}");
-            return None;
-        }
-    };
-    serde_json::from_str(&text)
-        .inspect_err(|error| log::warn!("{} is damaged: {error}", path.display()))
-        .ok()
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub five_hour: Option<RateLimit>,
+    pub week: Option<RateLimit>,
 }
 
-pub fn save_limit(path: &Path, limit: &RateLimit) -> Result<()> {
-    write_json(path, limit)
+impl Limits {
+    pub fn merge(&mut self, reported: RateLimit) -> bool {
+        let Some(slot) = self.slot_mut(reported.window) else {
+            return false;
+        };
+        let changed = slot.is_none_or(|current| {
+            RateLimit {
+                reported_at: reported.reported_at,
+                ..current
+            } != reported
+        });
+        *slot = Some(reported);
+        changed
+    }
+
+    pub fn windows(&self) -> [(LimitWindow, Option<&RateLimit>); 2] {
+        [
+            (LimitWindow::FiveHour, self.five_hour.as_ref()),
+            (LimitWindow::SevenDay, self.week.as_ref()),
+        ]
+    }
+
+    fn slot_mut(&mut self, window: LimitWindow) -> Option<&mut Option<RateLimit>> {
+        match window {
+            LimitWindow::FiveHour => Some(&mut self.five_hour),
+            LimitWindow::SevenDay => Some(&mut self.week),
+            LimitWindow::SevenDayOpus | LimitWindow::SevenDaySonnet | LimitWindow::Other => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UsageFile {
+    Single(RateLimit),
+    Limits(Limits),
+}
+
+pub fn load_limits(path: &Path) -> Limits {
+    let text = match read_optional(path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Limits::default(),
+        Err(error) => {
+            log::warn!("could not read the usage limits: {error:#}");
+            return Limits::default();
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(UsageFile::Limits(limits)) => limits,
+        Ok(UsageFile::Single(limit)) => {
+            let mut limits = Limits::default();
+            limits.merge(limit);
+            limits
+        }
+        Err(error) => {
+            log::warn!("{} is damaged: {error}", path.display());
+            Limits::default()
+        }
+    }
+}
+
+pub fn save_limits(path: &Path, limits: &Limits) -> Result<()> {
+    write_json(path, limits)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,26 +357,151 @@ mod tests {
         }
     }
 
+    fn limit_in(window: LimitWindow, percent: u8, resets_at: u64, reported_at: u64) -> RateLimit {
+        RateLimit {
+            window,
+            status: LimitStatus::Allowed,
+            percent: Some(percent),
+            resets_at: Some(resets_at),
+            reported_at,
+        }
+    }
+
     #[test]
-    fn a_saved_limit_loads_back_equal() {
+    fn each_window_keeps_its_last_report_and_only_a_real_change_is_written() {
+        let five_hour = |percent, resets_at, reported_at| {
+            limit_in(LimitWindow::FiveHour, percent, resets_at, reported_at)
+        };
+        let rejected = RateLimit {
+            status: LimitStatus::Rejected,
+            ..five_hour(40, 100, 2)
+        };
+        let cases = [
+            (None, five_hour(40, 100, 1), true),
+            (Some(five_hour(40, 100, 1)), five_hour(40, 100, 2), false),
+            (Some(five_hour(40, 100, 1)), five_hour(40, 100, 1), false),
+            (Some(five_hour(40, 100, 1)), five_hour(41, 100, 2), true),
+            (Some(five_hour(40, 100, 1)), five_hour(40, 200, 2), true),
+            (Some(five_hour(40, 100, 1)), rejected, true),
+        ];
+        for (current, reported, write) in cases {
+            let mut limits = Limits {
+                five_hour: current,
+                week: None,
+            };
+
+            assert_eq!(limits.merge(reported), write, "{current:?} -> {reported:?}");
+            assert_eq!(
+                limits,
+                Limits {
+                    five_hour: Some(reported),
+                    week: None
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_weekly_report_fills_the_week_and_keeps_the_five_hour_limit() {
+        let five_hour = limit_in(LimitWindow::FiveHour, 40, 100, 1);
+        let week = limit_in(LimitWindow::SevenDay, 12, 900, 2);
+        let mut limits = Limits::default();
+
+        assert!(limits.merge(five_hour));
+        assert!(limits.merge(week));
+
+        assert_eq!(
+            limits,
+            Limits {
+                five_hour: Some(five_hour),
+                week: Some(week)
+            }
+        );
+    }
+
+    #[test]
+    fn model_weekly_and_unknown_reports_are_ignored() {
+        let mut limits = Limits::default();
+
+        for window in [
+            LimitWindow::SevenDayOpus,
+            LimitWindow::SevenDaySonnet,
+            LimitWindow::Other,
+        ] {
+            assert!(!limits.merge(limit_in(window, 50, 100, 1)));
+        }
+
+        assert_eq!(limits, Limits::default());
+    }
+
+    #[test]
+    fn the_status_bar_windows_are_five_hour_then_week() {
+        let week = limit_in(LimitWindow::SevenDay, 12, 900, 2);
+        let limits = Limits {
+            five_hour: None,
+            week: Some(week),
+        };
+
+        assert_eq!(
+            limits.windows(),
+            [
+                (LimitWindow::FiveHour, None),
+                (LimitWindow::SevenDay, Some(&week))
+            ]
+        );
+        assert_eq!(LimitWindow::FiveHour.label(), "5h");
+        assert_eq!(LimitWindow::SevenDay.label(), "week");
+    }
+
+    #[test]
+    fn saved_limits_load_back_equal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("usage.json");
+        let limits = Limits {
+            five_hour: Some(limit_in(LimitWindow::FiveHour, 40, 100, NOW)),
+            week: Some(limit()),
+        };
 
-        save_limit(&path, &limit()).unwrap();
+        save_limits(&path, &limits).unwrap();
 
-        assert_eq!(load_limit(&path), Some(limit()));
+        assert_eq!(load_limits(&path), limits);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
-    fn a_missing_or_broken_file_gives_no_limit() {
+    fn an_old_file_with_one_limit_loads_into_its_window() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("usage.json");
-        assert_eq!(load_limit(&path), None);
+        std::fs::write(&path, serde_json::to_string(&limit()).unwrap()).unwrap();
+
+        assert_eq!(
+            load_limits(&path),
+            Limits {
+                five_hour: None,
+                week: Some(limit())
+            }
+        );
+    }
+
+    #[test]
+    fn an_old_file_with_an_ignored_window_loads_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        let opus = limit_in(LimitWindow::SevenDayOpus, 50, 100, NOW);
+        std::fs::write(&path, serde_json::to_string(&opus).unwrap()).unwrap();
+
+        assert_eq!(load_limits(&path), Limits::default());
+    }
+
+    #[test]
+    fn a_missing_or_broken_file_gives_no_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.json");
+        assert_eq!(load_limits(&path), Limits::default());
 
         std::fs::write(&path, "{ not json").unwrap();
 
-        assert_eq!(load_limit(&path), None);
+        assert_eq!(load_limits(&path), Limits::default());
     }
 
     #[test]

@@ -6,10 +6,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, MergeRequest, MrList,
-    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
-    ReviewVerdict, cli, column_from_gitlab_labels, days_ago, gitlab_workflow_label, origin, owned,
-    parse_remote, verdict_outcome,
+    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
+    MrList, MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
+    ReviewVerdict, cli, column_from_gitlab_labels, days_ago, gitlab_workflow_label,
+    normalize_color, origin, owned, parse_remote, verdict_outcome,
 };
 
 const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft
@@ -56,9 +56,28 @@ struct IssueJson {
     description: Option<String>,
     state: IssueState,
     closed_at: Option<String>,
-    labels: Vec<String>,
+    labels: Vec<LabelJson>,
     assignees: Vec<User>,
     web_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LabelJson {
+    Name(String),
+    Detail { name: String, color: Option<String> },
+}
+
+impl From<LabelJson> for Label {
+    fn from(json: LabelJson) -> Self {
+        match json {
+            LabelJson::Name(name) => Label { name, color: None },
+            LabelJson::Detail { name, color } => Label {
+                name,
+                color: color.as_deref().and_then(normalize_color),
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -192,14 +211,15 @@ fn read<T: DeserializeOwned>(json: &str) -> Result<T> {
 }
 
 fn to_issue(json: IssueJson) -> Issue {
-    let column = column_from_gitlab_labels(&json.labels, json.state == IssueState::Closed);
+    let labels: Vec<Label> = json.labels.into_iter().map(Label::from).collect();
+    let column = column_from_gitlab_labels(&labels, json.state == IssueState::Closed);
     Issue {
         id: json.iid,
         title: json.title,
         body: json.description.unwrap_or_default(),
         column,
         assignees: json.assignees.into_iter().map(|a| a.username).collect(),
-        labels: json.labels,
+        labels,
         url: json.web_url,
     }
 }
@@ -620,15 +640,17 @@ impl Provider for GitLab {
 
     fn issues(&self) -> Result<Vec<Issue>> {
         let since = days_ago(RECENT_DAYS);
-        let open = self.get(&format!("{PROJECT}/issues?state=opened&per_page=100"))?;
+        let open = self.get(&format!(
+            "{PROJECT}/issues?state=opened&per_page=100&with_labels_details=true"
+        ))?;
         let closed = self.get(&format!(
-            "{PROJECT}/issues?state=closed&updated_after={since}T00:00:00Z&per_page=100"
+            "{PROJECT}/issues?state=closed&updated_after={since}T00:00:00Z&per_page=100&with_labels_details=true"
         ))?;
         parse_issues(&open, &closed, &since)
     }
 
     fn issue(&self, id: u64) -> Result<IssueDetail> {
-        let issue = self.get(&format!("{PROJECT}/issues/{id}"))?;
+        let issue = self.get(&format!("{PROJECT}/issues/{id}?with_labels_details=true"))?;
         let notes = self.get(&format!(
             "{PROJECT}/issues/{id}/notes?sort=asc&per_page=100"
         ))?;
@@ -776,7 +798,13 @@ mod tests {
                 (42, Column::Done),
             ]
         );
-        assert_eq!(issues[0].labels, ["workflow::in progress", "Performance"]);
+        assert_eq!(
+            issues[0].labels,
+            [
+                label("workflow::in progress", Some("#428bca")),
+                label("Performance", Some("#dc143c")),
+            ]
+        );
         assert_eq!(
             issues[0].url,
             "https://gitlab.example.com/acme/shop/-/issues/45"
@@ -800,6 +828,29 @@ mod tests {
         assert_eq!(closed, [46, 42]);
     }
 
+    fn label(name: &str, color: Option<&str>) -> Label {
+        Label {
+            name: name.to_string(),
+            color: color.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn an_issue_with_plain_label_names_has_labels_without_color() {
+        let issue = parse_issue(
+            r#"{"iid": 47, "title": "Add footer", "description": null, "state": "opened",
+                "closed_at": null, "labels": ["web", "workflow::in progress"], "assignees": [],
+                "web_url": "https://gitlab.example.com/acme/shop/-/issues/47"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            issue.labels,
+            [label("web", None), label("workflow::in progress", None)]
+        );
+        assert_eq!(issue.column, Column::InProgress);
+    }
+
     #[test]
     fn issue_detail_skips_system_notes_and_lists_related_mrs() {
         let detail = parse_issue_detail(
@@ -811,6 +862,7 @@ mod tests {
 
         assert_eq!(detail.issue.id, 41);
         assert_eq!(detail.issue.column, Column::Done);
+        assert_eq!(detail.issue.labels[2], label("UI/UX", Some("#ffecdb")));
         assert_eq!(detail.comments.len(), 1);
         assert_eq!(detail.comments[0].body, "Looks good to me.");
         assert_eq!(detail.linked_mrs, [14]);

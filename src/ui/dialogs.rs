@@ -194,6 +194,22 @@ pub fn open_archive_dialog(
     });
 }
 
+pub fn open_delete_dialog(
+    task_title: String,
+    window: &mut Window,
+    cx: &mut App,
+    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    open_confirm_dialog(
+        format!("Delete \u{201c}{task_title}\u{201d}?").into(),
+        "The worktree folder with its uncommitted changes and the local branch with any commits that were not pushed are deleted for good. The issue, the merge request and the remote branch are not touched.",
+        "Delete",
+        window,
+        cx,
+        on_confirm,
+    );
+}
+
 pub fn open_cleanup_dialog(
     workspace_name: String,
     worktrees: Vec<WorktreeInfo>,

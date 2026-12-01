@@ -1,13 +1,18 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::sidebar::{Sidebar, SidebarItem as _, SidebarMenu, SidebarMenuItem};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, Theme, h_flex};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::sidebar::{Sidebar, SidebarItem, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::{
+    ActiveTheme as _, Collapsible, IconName, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{App, Entity, Hsla, IntoElement, ParentElement as _, Styled as _, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
 
 use crate::agents::hub::{AgentHub, TaskAgentStatus};
 
-use crate::model::{AppState, Selection, Task, TaskKind, Workspace};
+use crate::model::{AppState, Selection, TaskId, TaskKind, Workspace, WorkspaceId};
 use crate::ui::app_view::AppView;
 
 pub fn render_sidebar(
@@ -31,11 +36,11 @@ pub fn render_sidebar(
             })
             .on_click(select_handler(view, Selection::NeedsYou)),
     );
-    let workspaces: Vec<SidebarMenu> = state
+    let workspaces: Vec<WorkspaceBlock> = state
         .workspaces
         .iter()
         .enumerate()
-        .map(|(ix, workspace)| workspace_menu(ix, workspace, selection, view, hub.read(cx), cx))
+        .map(|(ix, workspace)| workspace_block(ix, workspace, selection, view, hub.read(cx), cx))
         .collect();
     let settings = SidebarMenu::new().child(
         SidebarMenuItem::new("Settings")
@@ -48,7 +53,10 @@ pub fn render_sidebar(
         .collapsible(false)
         .w(px(260.))
         .header(header(view, cx))
-        .child(needs_you)
+        .child(WorkspaceBlock {
+            menu: needs_you,
+            work: None,
+        })
         .children(workspaces)
         .footer(
             div()
@@ -77,14 +85,175 @@ fn header(view: &Entity<AppView>, cx: &App) -> impl IntoElement + use<> {
         )
 }
 
-fn workspace_menu(
+#[derive(Clone)]
+struct WorkspaceBlock {
+    menu: SidebarMenu,
+    work: Option<WorkSection>,
+}
+
+#[derive(Clone)]
+struct WorkSection {
+    workspace: WorkspaceId,
+    worktrees: Vec<WorktreeCard>,
+    view: Entity<AppView>,
+}
+
+#[derive(Clone)]
+struct WorktreeCard {
+    task: TaskId,
+    main: bool,
+    title: String,
+    branch: Option<String>,
+    stage: Option<String>,
+    dot: Option<Hsla>,
+    active: bool,
+}
+
+impl Collapsible for WorkspaceBlock {
+    fn collapsed(self, _: bool) -> Self {
+        self
+    }
+
+    fn is_collapsed(&self) -> bool {
+        false
+    }
+}
+
+impl SidebarItem for WorkspaceBlock {
+    fn render(
+        self,
+        id: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let id = id.into();
+        let menu = SidebarItem::render(
+            self.menu,
+            ElementId::NamedChild(id.clone().into(), "menu".into()),
+            window,
+            cx,
+        );
+        v_flex()
+            .id(id)
+            .gap_2()
+            .child(menu)
+            .when_some(self.work, |this, work| this.child(work.render(cx)))
+    }
+}
+
+impl WorkSection {
+    fn render(self, cx: &App) -> impl IntoElement + use<> {
+        let workspace = self.workspace;
+        let view = self.view;
+        v_flex()
+            .gap_1p5()
+            .child(
+                div()
+                    .pl_6()
+                    .text_xs()
+                    .text_color(cx.theme().sidebar_foreground.opacity(0.7))
+                    .child("Work"),
+            )
+            .children(
+                self.worktrees
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, card)| card.render(ix, workspace, &view, cx)),
+            )
+    }
+}
+
+impl WorktreeCard {
+    fn render(
+        self,
+        ix: usize,
+        workspace: WorkspaceId,
+        view: &Entity<AppView>,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let target = Selection::Task(workspace, self.task);
+        let details = self.branch.is_some() || self.stage.is_some();
+        let card = v_flex()
+            .id(("worktree", ix))
+            .ml_4()
+            .px_2()
+            .py_1p5()
+            .gap_0p5()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.sidebar_border)
+            .text_sm()
+            .cursor_pointer()
+            .map(|this| {
+                if self.active {
+                    this.font_medium()
+                        .bg(theme.tokens.sidebar_accent)
+                        .text_color(theme.sidebar_accent_foreground)
+                } else {
+                    this.hover(|this| {
+                        this.bg(theme.sidebar_accent.opacity(0.8))
+                            .text_color(theme.sidebar_accent_foreground)
+                    })
+                }
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .child(div().flex_1().truncate().child(self.title))
+                    .when_some(self.dot, |this, color| {
+                        this.child(div().flex_shrink_0().size_2().rounded_full().bg(color))
+                    }),
+            )
+            .when(details, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .justify_between()
+                        .text_xs()
+                        .font_normal()
+                        .text_color(theme.muted_foreground)
+                        .child(div().flex_1().truncate().children(self.branch))
+                        .children(self.stage.map(|stage| div().flex_shrink_0().child(stage))),
+                )
+            })
+            .on_click(select_handler(view, target));
+        if self.main {
+            return card.into_any_element();
+        }
+        let view = view.clone();
+        let task = self.task;
+        card.context_menu(move |menu, _, _| {
+            let archive = view.clone();
+            let delete = view.clone();
+            menu.item(
+                PopupMenuItem::new("Archive\u{2026}").on_click(move |_, window, cx| {
+                    archive.update(cx, |this, cx| {
+                        this.open_archive(workspace, task, window, cx)
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new("Delete\u{2026}")
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        delete.update(cx, |this, cx| this.open_delete(workspace, task, window, cx));
+                    }),
+            )
+        })
+        .into_any_element()
+    }
+}
+
+fn workspace_block(
     ix: usize,
     workspace: &Workspace,
     selection: Option<&Selection>,
     view: &Entity<AppView>,
     hub: &AgentHub,
     cx: &App,
-) -> SidebarMenu {
+) -> WorkspaceBlock {
     let id = workspace.id;
     let row = SidebarMenuItem::new(workspace.name.clone())
         .icon(if workspace.expanded {
@@ -129,11 +298,15 @@ fn workspace_menu(
             }
         });
     if !workspace.expanded {
-        return SidebarMenu::new().child(row);
+        return WorkspaceBlock {
+            menu: SidebarMenu::new().child(row),
+            work: None,
+        };
     }
     let board = Selection::Board(id);
     let merge_requests = Selection::MergeRequests(id);
-    let children = [
+    let menu = SidebarMenu::new().children([
+        row,
         child_item("Board", IconName::LayoutDashboard, board, selection, view),
         child_item(
             "Merge requests",
@@ -142,21 +315,34 @@ fn workspace_menu(
             selection,
             view,
         ),
-    ]
-    .into_iter()
-    .chain(
-        workspace
-            .tasks
-            .iter()
-            .filter(|task| !task.archived)
-            .map(|task| {
-                let dot = hub
-                    .task_status(task.id, cx)
-                    .map(|status| status_dot_color(status, cx.theme()));
-                task_item(workspace, task, dot, selection, view)
-            }),
-    );
-    SidebarMenu::new().child(row).children(children)
+    ]);
+    let worktrees = workspace
+        .tasks
+        .iter()
+        .filter(|task| !task.archived)
+        .map(|task| WorktreeCard {
+            task: task.id,
+            main: task.kind == TaskKind::Main,
+            title: task.title.clone(),
+            branch: task.branch.clone(),
+            stage: match task.kind {
+                TaskKind::Feature => task.stage.clone(),
+                TaskKind::Main | TaskKind::Review { .. } => None,
+            },
+            dot: hub
+                .task_status(task.id, cx)
+                .map(|status| status_dot_color(status, cx.theme())),
+            active: selection == Some(&Selection::Task(id, task.id)),
+        })
+        .collect();
+    WorkspaceBlock {
+        menu,
+        work: Some(WorkSection {
+            workspace: id,
+            worktrees,
+            view: view.clone(),
+        }),
+    }
 }
 
 fn child_item(
@@ -171,61 +357,6 @@ fn child_item(
         .pl_6()
         .active(selection == Some(&target))
         .on_click(select_handler(view, target))
-}
-
-fn task_item(
-    workspace: &Workspace,
-    task: &Task,
-    dot: Option<Hsla>,
-    selection: Option<&Selection>,
-    view: &Entity<AppView>,
-) -> SidebarMenuItem {
-    let target = Selection::Task(workspace.id, task.id);
-    let icon = match task.kind {
-        TaskKind::Main => IconName::Folder,
-        TaskKind::Feature | TaskKind::Review { .. } => IconName::SquareTerminal,
-    };
-    let stage = match task.kind {
-        TaskKind::Feature => task.stage.clone(),
-        TaskKind::Main | TaskKind::Review { .. } => None,
-    };
-    let item = SidebarMenuItem::new(task.title.clone())
-        .icon(icon)
-        .pl_6()
-        .active(selection == Some(&target))
-        .on_click(select_handler(view, target))
-        .when(dot.is_some() || stage.is_some(), |item| {
-            item.suffix(move |_, cx| {
-                h_flex()
-                    .gap_1p5()
-                    .when_some(stage.clone(), |this, stage| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(stage),
-                        )
-                    })
-                    .when_some(dot, |this, color| {
-                        this.child(div().size_2().rounded_full().bg(color))
-                    })
-            })
-        });
-    if task.kind == TaskKind::Main {
-        return item;
-    }
-    let view = view.clone();
-    let (workspace, task) = (workspace.id, task.id);
-    item.context_menu(move |menu, _, _| {
-        let view = view.clone();
-        menu.item(
-            PopupMenuItem::new("Archive\u{2026}").on_click(move |_, window, cx| {
-                view.update(cx, |this, cx| {
-                    this.open_archive(workspace, task, window, cx)
-                });
-            }),
-        )
-    })
 }
 
 fn select_handler(

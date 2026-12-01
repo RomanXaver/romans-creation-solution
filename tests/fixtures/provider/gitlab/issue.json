@@ -5,10 +5,38 @@
   "state": "closed",
   "closed_at": "2026-07-10T13:27:58.000+02:00",
   "labels": [
-    "In Review",
-    "Performance",
-    "UI/UX",
-    "workflow::ready to review"
+    {
+      "id": 104,
+      "name": "In Review",
+      "color": "#6699cc",
+      "description": null,
+      "description_html": "",
+      "text_color": "#FFFFFF"
+    },
+    {
+      "id": 101,
+      "name": "Performance",
+      "color": "#dc143c",
+      "description": null,
+      "description_html": "",
+      "text_color": "#FFFFFF"
+    },
+    {
+      "id": 105,
+      "name": "UI/UX",
+      "color": "#FFECDB",
+      "description": null,
+      "description_html": "",
+      "text_color": "#1F1E24"
+    },
+    {
+      "id": 106,
+      "name": "workflow::ready to review",
+      "color": "#428BCA",
+      "description": null,
+      "description_html": "",
+      "text_color": "#FFFFFF"
+    }
   ],
   "assignees": [
     {

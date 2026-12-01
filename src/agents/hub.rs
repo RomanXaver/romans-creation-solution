@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription};
@@ -11,7 +11,7 @@ use super::thread::{ThreadId, ThreadOptions, ThreadRecord, ThreadStatus};
 use crate::env::task_env;
 use crate::model::{Task, TaskId};
 use crate::paths;
-use crate::usage::{RateLimit, load_limit, save_limit};
+use crate::usage::{Limits, RateLimit, load_limits, save_limits};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskAgentStatus {
@@ -44,7 +44,7 @@ pub struct AgentHub {
     queue: SlotQueue,
     threads_dir: PathBuf,
     claude_projects_dir: PathBuf,
-    rate_limit: Option<RateLimit>,
+    limits: Limits,
     usage_file: PathBuf,
     usage_write: gpui_kit::Task<()>,
 }
@@ -78,28 +78,27 @@ impl AgentHub {
             queue: SlotQueue::default(),
             threads_dir,
             claude_projects_dir: paths::claude_projects_dir(),
-            rate_limit: load_limit(&usage_file),
+            limits: load_limits(&usage_file),
             usage_file,
             usage_write: gpui_kit::Task::ready(()),
         }
     }
 
-    pub fn rate_limit(&self) -> Option<&RateLimit> {
-        self.rate_limit.as_ref()
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     fn report_limit(&mut self, reported: RateLimit, cx: &mut Context<Self>) {
-        let (limit, changed) = merge_limit(self.rate_limit.as_ref(), reported);
-        self.rate_limit = Some(limit);
-        if !changed {
+        if !self.limits.merge(reported) {
             return;
         }
+        let limits = self.limits;
         let previous = std::mem::replace(&mut self.usage_write, gpui_kit::Task::ready(()));
         let usage_file = self.usage_file.clone();
         self.usage_write = cx.background_spawn(async move {
             previous.await;
-            if let Err(error) = save_limit(&usage_file, &limit) {
-                log::error!("could not save the usage limit: {error:#}");
+            if let Err(error) = save_limits(&usage_file, &limits) {
+                log::error!("could not save the usage limits: {error:#}");
             }
         });
         cx.emit(AgentHubEvent::Changed);
@@ -150,10 +149,7 @@ impl AgentHub {
     }
 
     pub fn attach_task(&mut self, task: &Task, repo: &str, cx: &mut Context<Self>) {
-        let (records, rest) = std::mem::take(&mut self.detached)
-            .into_iter()
-            .partition::<Vec<_>, _>(|record| record.task_id == task.id);
-        self.detached = rest;
+        let records = take_records(&mut self.detached, task.id);
         if records.is_empty() {
             return;
         }
@@ -185,6 +181,19 @@ impl AgentHub {
         }
         cx.emit(AgentHubEvent::Changed);
         cx.notify();
+    }
+
+    pub fn delete_task_threads(
+        &mut self,
+        task: TaskId,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<Result<()>> {
+        let records = take_records(&mut self.detached, task);
+        let threads_dir = self.threads_dir.clone();
+        let claude_projects_dir = self.claude_projects_dir.clone();
+        cx.background_spawn(
+            async move { delete_threads(&threads_dir, &claude_projects_dir, &records) },
+        )
     }
 
     pub fn delete_thread(
@@ -327,6 +336,24 @@ fn free_slot(queue: &mut SlotQueue, record: &ThreadRecord) -> Option<ThreadId> {
     queue.finish(&record.agent, record.id)
 }
 
+fn take_records(records: &mut Vec<ThreadRecord>, task: TaskId) -> Vec<ThreadRecord> {
+    let (taken, rest) = std::mem::take(records)
+        .into_iter()
+        .partition(|record| record.task_id == task);
+    *records = rest;
+    taken
+}
+
+fn delete_threads(
+    threads_dir: &Path,
+    claude_projects_dir: &Path,
+    records: &[ThreadRecord],
+) -> Result<()> {
+    records
+        .iter()
+        .try_for_each(|record| delete_thread(threads_dir, claude_projects_dir, record))
+}
+
 fn settle_delete<T>(
     entries: &mut Vec<T>,
     is_deleted: impl Fn(&T) -> bool,
@@ -335,16 +362,6 @@ fn settle_delete<T>(
     result?;
     entries.retain(|entry| !is_deleted(entry));
     Ok(())
-}
-
-fn merge_limit(current: Option<&RateLimit>, reported: RateLimit) -> (RateLimit, bool) {
-    let changed = current.is_none_or(|current| {
-        RateLimit {
-            reported_at: reported.reported_at,
-            ..*current
-        } != reported
-    });
-    (reported, changed)
 }
 
 fn agent_and_id(thread: &Entity<AgentThread>, cx: &App) -> (String, ThreadId) {
@@ -377,7 +394,6 @@ mod tests {
 
     use super::*;
     use crate::agents::store::save_thread;
-    use crate::usage::{LimitStatus, LimitWindow};
 
     #[test]
     fn a_turn_ends_only_when_working_changes_to_something_else() {
@@ -561,41 +577,29 @@ mod tests {
         assert_eq!(queue.finish(&next.agent, next.id), Some(last.id));
     }
 
-    fn limit(percent: u8, resets_at: u64, reported_at: u64) -> RateLimit {
-        RateLimit {
-            window: LimitWindow::FiveHour,
-            status: LimitStatus::Allowed,
-            percent: Some(percent),
-            resets_at: Some(resets_at),
-            reported_at,
+    #[test]
+    fn deleting_a_task_s_threads_removes_only_its_records_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (threads_dir, projects) = (dir.path().join("threads"), dir.path().join("projects"));
+        let (deleted, kept) = (TaskId::new(), TaskId::new());
+        let records = [record_for(deleted), record_for(kept), record_for(deleted)];
+        for record in &records {
+            save_thread(&threads_dir, record).unwrap();
         }
+        let mut detached = records.to_vec();
+
+        let taken = take_records(&mut detached, deleted);
+        delete_threads(&threads_dir, &projects, &taken).unwrap();
+
+        assert_eq!(taken, vec![records[0].clone(), records[2].clone()]);
+        assert_eq!(detached, vec![records[1].clone()]);
+        assert_eq!(
+            load_threads(&threads_dir).unwrap(),
+            vec![records[1].clone()]
+        );
     }
 
-    #[test]
-    fn the_last_reported_limit_wins_and_only_a_real_change_is_written() {
-        let rejected = RateLimit {
-            status: LimitStatus::Rejected,
-            ..limit(40, 100, 2)
-        };
-        let weekly = RateLimit {
-            window: LimitWindow::SevenDay,
-            ..limit(40, 100, 2)
-        };
-        let cases = [
-            (None, limit(40, 100, 1), true),
-            (Some(limit(40, 100, 1)), limit(40, 100, 2), false),
-            (Some(limit(40, 100, 1)), limit(40, 100, 1), false),
-            (Some(limit(40, 100, 1)), limit(41, 100, 2), true),
-            (Some(limit(40, 100, 1)), limit(40, 200, 2), true),
-            (Some(limit(40, 100, 1)), rejected, true),
-            (Some(limit(40, 100, 1)), weekly, true),
-        ];
-        for (current, reported, write) in cases {
-            assert_eq!(
-                merge_limit(current.as_ref(), reported),
-                (reported, write),
-                "{current:?} -> {reported:?}"
-            );
-        }
+    fn record_for(task: TaskId) -> ThreadRecord {
+        ThreadRecord::new(task, "claude".to_string(), "Claude".to_string())
     }
 }

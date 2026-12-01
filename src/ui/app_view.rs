@@ -725,6 +725,73 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remove_task_files(
+            task,
+            worktree::remove_worktree,
+            window,
+            cx,
+            move |this, window, cx| this.archive(workspace, task, window, cx),
+        );
+    }
+
+    pub fn open_delete(
+        &mut self,
+        workspace: WorkspaceId,
+        task: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, target)) = state::find_task(&self.state, task) else {
+            return;
+        };
+        let view = cx.entity();
+        dialogs::open_delete_dialog(target.title.clone(), window, cx, move |window, cx| {
+            view.update(cx, |this, cx| this.delete(workspace, task, window, cx));
+        });
+    }
+
+    fn delete(
+        &mut self,
+        workspace: WorkspaceId,
+        task: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_task_files(
+            task,
+            worktree::force_remove_worktree,
+            window,
+            cx,
+            move |this, window, cx| {
+                let deletion = this
+                    .hub
+                    .update(cx, |hub, cx| hub.delete_task_threads(task, cx));
+                cx.spawn_in(window, async move |_, cx| {
+                    if let Err(err) = deletion.await {
+                        let _ = cx.update(|window, cx| {
+                            notify_error(
+                                format!("Could not delete the agent threads: {err:#}"),
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
+                state::delete_task(&mut this.state, workspace, task);
+                this.changed(window, cx);
+            },
+        );
+    }
+
+    fn remove_task_files(
+        &mut self,
+        task: TaskId,
+        remove: fn(&Path, &Path, Option<&str>) -> Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_removed: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let Some((repo_path, target)) = state::find_task(&self.state, task)
             .map(|(workspace, target)| (workspace.repo_path.clone(), target))
         else {
@@ -734,14 +801,13 @@ impl AppView {
         self.hub.update(cx, |hub, cx| hub.drop_task(task, cx));
         self.terminals.remove(&task);
         let kept = self.drop_task_views(task, cx);
-        let removal = cx.background_spawn(async move {
-            worktree::remove_worktree(&repo_path, &worktree, branch.as_deref())
-        });
+        let removal =
+            cx.background_spawn(async move { remove(&repo_path, &worktree, branch.as_deref()) });
         cx.spawn_in(window, async move |this, cx| {
             let result = removal.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
-                    this.archive(workspace, task, window, cx);
+                    on_removed(this, window, cx);
                     if let Some(kept) = kept {
                         show_kept_edits(&kept, window, cx);
                     }
@@ -950,7 +1016,7 @@ impl AppView {
         status_bar::render_status_bar(
             task,
             thread.as_ref().map(|thread| thread.read(cx).record()),
-            hub.rate_limit(),
+            hub.limits(),
             unix_now(),
             update,
             cx,

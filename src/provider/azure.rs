@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use crate::git::Repo;
 use crate::provider::{
-    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, MergeRequest, MrList,
-    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
+    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
+    MrList, MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
     ReviewVerdict, cli, origin, owned, parse_remote, verdict_outcome,
 };
 use crate::worktree::check_branch_name;
@@ -333,7 +333,10 @@ fn to_issue(item: WorkItem, repo: &AzureRepo) -> Option<Issue> {
             .split(';')
             .map(str::trim)
             .filter(|tag| !tag.is_empty())
-            .map(str::to_string)
+            .map(|tag| Label {
+                name: tag.to_string(),
+                color: None,
+            })
             .collect(),
         url: format!(
             "{}/{}/_workitems/edit/{}",
@@ -917,7 +920,12 @@ mod tests {
                 (15, Column::Done),
             ]
         );
-        assert_eq!(issues[0].labels, ["shop", "frontend"]);
+        let labels: Vec<_> = issues[0]
+            .labels
+            .iter()
+            .map(|label| (label.name.as_str(), label.color.as_deref()))
+            .collect();
+        assert_eq!(labels, [("shop", None), ("frontend", None)]);
         assert_eq!(issues[0].assignees, ["Alice Example"]);
         assert_eq!(
             issues[0].url,

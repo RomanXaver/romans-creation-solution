@@ -105,6 +105,15 @@ pub fn archive_task(state: &mut AppState, workspace: WorkspaceId, task: TaskId) 
     }
 }
 
+pub fn delete_task(state: &mut AppState, workspace: WorkspaceId, task: TaskId) {
+    if let Some(target) = workspace_mut(state, workspace) {
+        target.tasks.retain(|t| t.id != task);
+    }
+    if state.selection == Some(Selection::Task(workspace, task)) {
+        state.selection = main_selection(state, workspace);
+    }
+}
+
 pub fn workspace_for_selection(state: &AppState) -> Option<WorkspaceId> {
     let selected = match state.selection {
         Some(Selection::Board(id) | Selection::MergeRequests(id) | Selection::Task(id, _)) => {
@@ -334,6 +343,42 @@ mod tests {
         archive_task(&mut state, ws, task_id);
 
         assert_eq!(state.selection, Some(Selection::NeedsYou));
+    }
+
+    #[test]
+    fn deleting_the_selected_task_removes_it_and_selects_the_workspace_main() {
+        let mut state = AppState::default();
+        let ws = add_workspace(&mut state, PathBuf::from("/a"), "a".to_string());
+        let kept = feature_task("kept");
+        let kept_id = kept.id;
+        add_task(&mut state, ws, kept);
+        let task = feature_task("login");
+        let task_id = task.id;
+        add_task(&mut state, ws, task);
+
+        delete_task(&mut state, ws, task_id);
+
+        let ids: Vec<TaskId> = state.workspaces[0].tasks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![main_of(&state, ws), kept_id]);
+        assert_eq!(
+            state.selection,
+            Some(Selection::Task(ws, main_of(&state, ws)))
+        );
+    }
+
+    #[test]
+    fn deleting_another_task_keeps_the_selection() {
+        let mut state = AppState::default();
+        let ws = add_workspace(&mut state, PathBuf::from("/a"), "a".to_string());
+        let task = feature_task("login");
+        let task_id = task.id;
+        add_task(&mut state, ws, task);
+        state.selection = Some(Selection::Board(ws));
+
+        delete_task(&mut state, ws, task_id);
+
+        assert_eq!(state.workspaces[0].tasks.len(), 1);
+        assert_eq!(state.selection, Some(Selection::Board(ws)));
     }
 
     #[test]

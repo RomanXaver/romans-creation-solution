@@ -6,14 +6,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, MergeRequest, MrList,
-    MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
-    ReviewVerdict, cli, days_ago, origin, owned, parse_remote,
+    BoardSetup, Column, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label, MergeRequest,
+    MrList, MrState, Pipeline, Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread,
+    ReviewVerdict, cli, days_ago, normalize_color, origin, owned, parse_remote,
 };
 
 const ISSUE_FRAGMENT: &str = r#"fragment issue on Issue { number title body url state closedAt
   assignees(first: 10) { nodes { login } }
-  labels(first: 20) { nodes { name } }
+  labels(first: 20) { nodes { name color } }
   projectItems(first: 10) { nodes { project { id }
     fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } }"#;
 
@@ -86,11 +86,6 @@ struct Login {
 }
 
 #[derive(Deserialize)]
-struct Name {
-    name: String,
-}
-
-#[derive(Deserialize)]
 struct Id {
     id: String,
 }
@@ -121,6 +116,12 @@ struct ProjectItem {
 }
 
 #[derive(Deserialize)]
+struct LabelNode {
+    name: String,
+    color: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IssueNode {
     number: u64,
@@ -130,7 +131,7 @@ struct IssueNode {
     state: IssueState,
     closed_at: Option<String>,
     assignees: Nodes<Login>,
-    labels: Nodes<Name>,
+    labels: Nodes<LabelNode>,
     project_items: Nodes<ProjectItem>,
 }
 
@@ -360,7 +361,15 @@ fn to_issue(node: IssueNode, project: Option<&str>) -> Issue {
         body: node.body,
         column,
         assignees: node.assignees.nodes.into_iter().map(|a| a.login).collect(),
-        labels: node.labels.nodes.into_iter().map(|l| l.name).collect(),
+        labels: node
+            .labels
+            .nodes
+            .into_iter()
+            .map(|label| Label {
+                color: normalize_color(&label.color),
+                name: label.name,
+            })
+            .collect(),
         url: node.url,
     }
 }
@@ -771,6 +780,24 @@ mod tests {
             .collect()
     }
 
+    fn label(name: &str, color: &str) -> Label {
+        Label {
+            name: name.to_string(),
+            color: Some(color.to_string()),
+        }
+    }
+
+    #[test]
+    fn issue_labels_carry_their_color_as_hash_rrggbb() {
+        let issues = parse_issues(&fixture("issues.json"), "2026-11-01").unwrap();
+
+        let wish_list = issues.iter().find(|issue| issue.id == 188).unwrap();
+        assert_eq!(
+            wish_list.labels,
+            [label("enhancement", "#a2eeef"), label("support", "#fbca04")]
+        );
+    }
+
     #[test]
     fn issues_take_their_column_from_the_linked_project_status() {
         let issues = parse_issues(&fixture("issues.json"), "2026-11-01").unwrap();
@@ -788,7 +815,7 @@ mod tests {
             ]
         );
         assert_eq!(issues[1].assignees, ["user1"]);
-        assert_eq!(issues[0].labels, ["documentation"]);
+        assert_eq!(issues[0].labels, [label("documentation", "#0075ca")]);
         assert_eq!(issues[0].url, "https://github.com/acme/shop/issues/178");
     }
 

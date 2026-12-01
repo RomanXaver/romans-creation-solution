@@ -6,8 +6,22 @@
     "state": "opened",
     "closed_at": null,
     "labels": [
-      "workflow::in progress",
-      "Performance"
+      {
+        "id": 100,
+        "name": "workflow::in progress",
+        "color": "#428BCA",
+        "description": null,
+        "description_html": "",
+        "text_color": "#FFFFFF"
+      },
+      {
+        "id": 101,
+        "name": "Performance",
+        "color": "#dc143c",
+        "description": null,
+        "description_html": "",
+        "text_color": "#FFFFFF"
+      }
     ],
     "assignees": [],
     "web_url": "https://gitlab.example.com/acme/shop/-/issues/45"
@@ -29,7 +43,14 @@
     "state": "opened",
     "closed_at": null,
     "labels": [
-      "workflow::on hold"
+      {
+        "id": 102,
+        "name": "workflow::on hold",
+        "color": "#8fbc8f",
+        "description": null,
+        "description_html": "",
+        "text_color": "#FFFFFF"
+      }
     ],
     "assignees": [],
     "web_url": "https://gitlab.example.com/acme/shop/-/issues/40"

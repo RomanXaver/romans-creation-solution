@@ -6,8 +6,8 @@ use gpui_kit::{AnyElement, App, Hsla, IntoElement, ParentElement as _, Styled as
 use crate::agents::thread::{ContextUsage, ThreadRecord};
 use crate::model::{Task, Workspace};
 use crate::usage::{
-    BAR_CELLS, Level, LimitStatus, RateLimit, age_text, context_percent, filled_cells, level,
-    local_clock_text, model_label, percent_text, tokens_text,
+    BAR_CELLS, Level, LimitStatus, LimitWindow, Limits, RateLimit, age_text, context_percent,
+    filled_cells, level, local_clock_text, model_label, percent_text, tokens_text,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,11 +34,15 @@ pub fn update_text(status: UpdateStatus) -> Option<String> {
 pub fn render_status_bar(
     task: Option<(&Workspace, &Task)>,
     thread: Option<&ThreadRecord>,
-    limit: Option<&RateLimit>,
+    limits: &Limits,
     now: u64,
     update: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
+    let [five_hour, week] = limits.windows().map(|(window, limit)| match limit {
+        Some(limit) => limit_segment(limit, now, cx),
+        None => empty_limit_segment(window, cx),
+    });
     let segments = [
         thread
             .and_then(|thread| thread.model.as_deref())
@@ -46,7 +50,8 @@ pub fn render_status_bar(
         thread
             .and_then(|thread| thread.context)
             .and_then(|context| context_segment(context, cx)),
-        limit.map(|limit| limit_segment(limit, now, cx)),
+        Some(five_hour),
+        Some(week),
         task.and_then(|(workspace, task)| branch_segment(workspace, task, cx)),
     ];
     let mut bar = StatusBar::new().flex_shrink_0();
@@ -128,6 +133,16 @@ fn limit_segment(limit: &RateLimit, now: u64, cx: &App) -> AnyElement {
             format!("({})", age_text(limit.reported_at, now)),
             tint(theme.muted_foreground),
         ))
+        .into_any_element()
+}
+
+fn empty_limit_segment(window: LimitWindow, cx: &App) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .gap_1()
+        .child(text(window.label(), muted))
+        .child(meter(0, muted, cx))
+        .child(text("\u{2013}", muted))
         .into_any_element()
 }
 

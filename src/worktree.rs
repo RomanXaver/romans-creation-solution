@@ -165,9 +165,21 @@ fn is_worktree(repo: &Path, path: &Path) -> Result<bool> {
 }
 
 pub fn remove_worktree(repo: &Path, path: &Path, branch: Option<&str>) -> Result<()> {
+    remove(repo, path, branch, &[])
+}
+
+pub fn force_remove_worktree(repo: &Path, path: &Path, branch: Option<&str>) -> Result<()> {
+    remove(repo, path, branch, &["--force"])
+}
+
+fn remove(repo: &Path, path: &Path, branch: Option<&str>, flags: &[&str]) -> Result<()> {
     git(repo, &["worktree", "prune"])?;
     if is_worktree(repo, path)? {
-        git(repo, &["worktree", "remove", &path.to_string_lossy()])?;
+        let path = path.to_string_lossy();
+        let mut args = vec!["worktree", "remove"];
+        args.extend_from_slice(flags);
+        args.push(&path);
+        git(repo, &args)?;
     }
     if let Some(branch) = branch
         && !git(repo, &["branch", "--list", branch])?.is_empty()
@@ -576,6 +588,22 @@ mod tests {
         std::fs::write(path.join("a.txt"), "dirty").unwrap();
         assert!(remove_worktree(&f.repo, &path, Some("feat/1-cart")).is_err());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn force_remove_deletes_a_dirty_worktree_and_its_unpushed_branch() {
+        let f = fixture();
+        let path = f.root.join("shop/feat-1-cart");
+        create_feature_worktree(&f.repo, "feat/1-cart", &path).unwrap();
+        commit(&path, "unpushed.txt");
+        std::fs::write(path.join("a.txt"), "changed").unwrap();
+        std::fs::write(path.join("new.txt"), "untracked").unwrap();
+
+        force_remove_worktree(&f.repo, &path, Some("feat/1-cart")).unwrap();
+
+        assert!(!path.exists());
+        assert_eq!(list_worktrees(&f.repo).unwrap().len(), 1);
+        assert_eq!(run(&f.repo, &["branch", "--list", "feat/1-cart"]), "");
     }
 
     #[test]

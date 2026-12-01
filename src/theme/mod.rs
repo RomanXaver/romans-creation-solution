@@ -209,6 +209,26 @@ pub fn contrast(a: Rgba, b: Rgba) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+pub fn black_or_white_on(color: Rgba) -> Rgba {
+    let black = Rgba {
+        r: 0.,
+        g: 0.,
+        b: 0.,
+        a: 1.,
+    };
+    let white = Rgba {
+        r: 1.,
+        g: 1.,
+        b: 1.,
+        a: 1.,
+    };
+    if contrast(black, color) >= contrast(white, color) {
+        black
+    } else {
+        white
+    }
+}
+
 fn luminance(color: Rgba) -> f32 {
     let channel = |value: f32| {
         if value <= 0.03928 {
@@ -732,6 +752,17 @@ mod tests {
             Rgba::try_from("#FFFFFF").unwrap(),
         );
         assert!((ratio - 21.).abs() < 0.01, "{ratio}");
+    }
+
+    #[test]
+    fn text_on_a_color_is_black_or_white_whichever_contrasts_more() {
+        let black = Rgba::try_from("#000000").unwrap();
+        let white = Rgba::try_from("#ffffff").unwrap();
+        let text_on = |hex: &str| black_or_white_on(Rgba::try_from(hex).unwrap());
+        assert_eq!(text_on("#fbca04"), black);
+        assert_eq!(text_on("#a2eeef"), black);
+        assert_eq!(text_on("#0052cc"), white);
+        assert_eq!(text_on("#dc143c"), white);
     }
 
     #[test]
