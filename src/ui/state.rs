@@ -149,7 +149,7 @@ pub fn selected_task(state: &AppState) -> Option<(&Workspace, &Task)> {
 pub fn fix_selection(state: &mut AppState) {
     let has_workspace = |id: WorkspaceId| workspace(state, id).is_some();
     let valid = match state.selection {
-        Some(Selection::NeedsYou | Selection::Settings) => true,
+        Some(Selection::Terminal | Selection::NeedsYou | Selection::Settings) => true,
         Some(Selection::Board(id) | Selection::MergeRequests(id)) => has_workspace(id),
         Some(Selection::Task(..)) => selected_task(state).is_some_and(|(_, task)| !task.archived),
         None => false,
@@ -457,6 +457,18 @@ mod tests {
         state.selection = Some(Selection::Board(WorkspaceId::new()));
         fix_selection(&mut state);
         assert_eq!(state.selection, Some(Selection::Task(ws, main)));
+    }
+
+    #[test]
+    fn fix_selection_keeps_the_terminal_without_workspaces() {
+        let mut state = AppState {
+            selection: Some(Selection::Terminal),
+            ..AppState::default()
+        };
+
+        fix_selection(&mut state);
+
+        assert_eq!(state.selection, Some(Selection::Terminal));
     }
 
     #[test]

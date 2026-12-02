@@ -121,6 +121,7 @@ pub enum View {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Selection {
+    Terminal,
     NeedsYou,
     Board(WorkspaceId),
     MergeRequests(WorkspaceId),

@@ -24,7 +24,11 @@ pub fn render_sidebar(
     cx: &mut App,
 ) -> impl IntoElement + use<> {
     let selection = state.selection.as_ref();
-    let needs_you = SidebarMenu::new().child(
+    let top = SidebarMenu::new().children([
+        SidebarMenuItem::new("Terminal")
+            .icon(IconName::SquareTerminal)
+            .active(selection == Some(&Selection::Terminal))
+            .on_click(select_handler(view, Selection::Terminal)),
         SidebarMenuItem::new("Needs you")
             .icon(IconName::Inbox)
             .active(selection == Some(&Selection::NeedsYou))
@@ -35,7 +39,7 @@ pub fn render_sidebar(
                     .child(needs_you.to_string())
             })
             .on_click(select_handler(view, Selection::NeedsYou)),
-    );
+    ]);
     let workspaces: Vec<WorkspaceBlock> = state
         .workspaces
         .iter()
@@ -54,7 +58,7 @@ pub fn render_sidebar(
         .w(px(260.))
         .header(header(view, cx))
         .child(WorkspaceBlock {
-            menu: needs_you,
+            menu: top,
             work: None,
         })
         .children(workspaces)
