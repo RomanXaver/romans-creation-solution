@@ -3,11 +3,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-branch="$(git symbolic-ref --short -q HEAD || true)"
+branch=main
 
-if [ -z "$branch" ]; then
-    echo "HEAD is detached, so there is no branch to pull."
-elif git remote get-url origin >/dev/null 2>&1; then
+git switch "$branch"
+if git remote get-url origin >/dev/null 2>&1; then
     git pull --ff-only origin "$branch"
 else
     echo "There is no origin remote, so nothing is pulled."
@@ -49,11 +48,6 @@ rm -rf /Applications/rcs.app
 mv /Applications/rcs.app.new /Applications/rcs.app
 mkdir -p "$HOME/.cargo/bin"
 ln -sf /Applications/rcs.app/Contents/MacOS/rcs "$HOME/.cargo/bin/rcs"
-
-if [ -z "$branch" ]; then
-    echo "HEAD is detached, so ~/.rcs/install.json is not written and in-app updates stay as they were."
-    exit 0
-fi
 
 mkdir -p "$HOME/.rcs"
 python3 -c 'import json, sys; json.dump({"repo": sys.argv[1], "branch": sys.argv[2]}, open(sys.argv[3], "w"))' \
