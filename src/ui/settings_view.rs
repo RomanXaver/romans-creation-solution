@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 use crate::dotagents::{MemoryHit, Skill, list_skills, read_rules, search_memory, write_rules};
-use crate::ui::{Glow as _, muted, notify_error, task_view};
+use crate::ui::{muted, notify_error, task_view};
 use crate::update::load_install;
 use crate::{paths, theme};
 use harnesses::{Harnesses, load_harnesses};
@@ -330,7 +330,7 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn rules(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rules(&self, cx: &mut Context<Self>) -> AnyElement {
         let dirty = self.rules_dirty(cx);
         let header = h_flex()
             .gap_2()
@@ -358,19 +358,13 @@ impl SettingsView {
                     .small()
                     .label("Save")
                     .disabled(!dirty)
-                    .glow(cx)
                     .on_click(cx.listener(|this, _, window, cx| this.save_rules(window, cx))),
             );
         v_flex()
             .size_full()
             .gap_2()
             .child(header)
-            .child(
-                Textarea::new(&self.rules_input)
-                    .flex_1()
-                    .min_h_0()
-                    .focus_glow(&self.rules_input.focus_handle(cx), window, cx),
-            )
+            .child(Textarea::new(&self.rules_input).flex_1().min_h_0())
             .into_any_element()
     }
 
@@ -418,7 +412,7 @@ impl SettingsView {
         )
     }
 
-    fn memory(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn memory(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.memory_hits.iter().enumerate().map(|(ix, hit)| {
             let path = hit.path.clone();
             let relative = hit.path.strip_prefix(&self.memory_dir).unwrap_or(&hit.path);
@@ -451,15 +445,7 @@ impl SettingsView {
         });
         let list = v_flex()
             .size_full()
-            .child(
-                div()
-                    .p_2()
-                    .child(Input::new(&self.memory_input).small().focus_glow(
-                        &self.memory_input.focus_handle(cx),
-                        window,
-                        cx,
-                    )),
-            )
+            .child(div().p_2().child(Input::new(&self.memory_input).small()))
             .child(
                 div()
                     .id("memory-hits")
@@ -538,12 +524,12 @@ impl Focusable for SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.section {
             Section::Appearance => self.appearance(cx),
-            Section::Rules => self.rules(window, cx),
+            Section::Rules => self.rules(cx),
             Section::Skills => self.skills(cx),
-            Section::Memory => self.memory(window, cx),
+            Section::Memory => self.memory(cx),
             Section::Harnesses => self.harnesses(cx),
         };
         let padded = matches!(

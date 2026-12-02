@@ -3,15 +3,14 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 
 use super::panels::label;
 use super::{Asking, SAVE_DELAY, StageEvent, StagePanel};
 use crate::provider::{DraftComment, ReviewVerdict};
-use crate::ui::{Glow as _, muted};
+use crate::ui::muted;
 
 pub(super) struct ReviewInputs {
     drafts: Vec<Entity<TextareaState>>,
@@ -143,7 +142,7 @@ impl StagePanel {
         } else if self.files.findings.is_none() && state.review_drafts.is_empty() {
             muted("Waiting for the review\u{2026}", cx)
         } else {
-            self.render_drafts(window, cx)
+            self.render_drafts(cx)
         };
         v_flex()
             .size_full()
@@ -166,7 +165,7 @@ impl StagePanel {
             .into_any_element()
     }
 
-    fn render_drafts(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn render_drafts(&self, cx: &Context<Self>) -> AnyElement {
         let drafts = &self.task.stage_state.review_drafts;
         let verdict = |id: &'static str, text: &'static str, verdict: ReviewVerdict| {
             Button::new(id)
@@ -185,17 +184,11 @@ impl StagePanel {
                     .iter()
                     .zip(&self.review_inputs.drafts)
                     .enumerate()
-                    .map(|(index, (draft, input))| {
-                        self.render_draft(index, draft, input, window, cx)
-                    }),
+                    .map(|(index, (draft, input))| self.render_draft(index, draft, input, cx)),
             )
             .child(label("Summary", cx))
-            .child(Textarea::new(summary).focus_glow(&summary.focus_handle(cx), window, cx))
-            .child(
-                verdict("review-approve", "Approve", ReviewVerdict::Approve)
-                    .primary()
-                    .glow(cx),
-            )
+            .child(Textarea::new(summary))
+            .child(verdict("review-approve", "Approve", ReviewVerdict::Approve).primary())
             .child(
                 verdict(
                     "review-request-changes",
@@ -213,7 +206,6 @@ impl StagePanel {
         index: usize,
         draft: &DraftComment,
         input: &Entity<TextareaState>,
-        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let asking = self.asking == Some(Asking::Draft(index));
@@ -230,7 +222,7 @@ impl StagePanel {
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("{}:{}", draft.path, draft.line)),
             )
-            .child(Textarea::new(input).focus_glow(&input.focus_handle(cx), window, cx))
+            .child(Textarea::new(input))
             .child(
                 h_flex()
                     .gap_1()
@@ -254,7 +246,7 @@ impl StagePanel {
                     ),
             )
             .when(asking, |this| {
-                this.child(self.render_ask_row(("draft-send", index), window, cx))
+                this.child(self.render_ask_row(("draft-send", index), cx))
             })
             .into_any_element()
     }

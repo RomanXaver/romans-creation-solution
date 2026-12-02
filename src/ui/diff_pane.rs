@@ -156,7 +156,7 @@ fn render_note(note: Option<&DiffNote>, cx: &App) -> AnyElement {
         .m_2()
         .p_2()
         .gap_1()
-        .rounded_md()
+        .rounded(cx.theme().radius)
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)

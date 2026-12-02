@@ -4,8 +4,8 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Focusable as _, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use super::{Asking, ChecksStatus, StageEvent, StagePanel};
@@ -14,7 +14,7 @@ use crate::stages::findings::{Finding, Severity, Triage};
 use crate::stages::flow;
 use crate::stages::workflow::StageConfig;
 use crate::stages::{MemoryStep, gate_open};
-use crate::ui::{Glow as _, muted};
+use crate::ui::muted;
 
 const PLAN_HEIGHT: f32 = 420.;
 const CHECK_OUTPUT_HEIGHT: f32 = 240.;
@@ -48,23 +48,18 @@ fn triage_text(triage: Triage) -> &'static str {
 }
 
 impl StagePanel {
-    pub(super) fn render_plan(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_plan(&self, cx: &Context<Self>) -> AnyElement {
         if self.files.plan.is_none() {
             return muted("Waiting for the plan\u{2026}", cx);
         }
         v_flex()
             .gap_2()
-            .child(
-                Textarea::new(&self.plan_input)
-                    .h(px(PLAN_HEIGHT))
-                    .focus_glow(&self.plan_input.focus_handle(cx), window, cx),
-            )
+            .child(Textarea::new(&self.plan_input).h(px(PLAN_HEIGHT)))
             .child(
                 Button::new("approve-plan")
                     .label("Approve")
                     .small()
                     .primary()
-                    .glow(cx)
                     .on_click(cx.listener(|this, _, window, cx| this.approve(window, cx))),
             )
             .into_any_element()
@@ -113,7 +108,6 @@ impl StagePanel {
                                 .label("Start Docker")
                                 .xsmall()
                                 .primary()
-                                .glow(cx)
                                 .on_click(
                                     cx.listener(|_, _, _, cx| cx.emit(StageEvent::StartDocker)),
                                 ),
@@ -176,12 +170,7 @@ impl StagePanel {
             .into_any_element()
     }
 
-    pub(super) fn render_review(
-        &self,
-        stage: &StageConfig,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_review(&self, stage: &StageConfig, cx: &Context<Self>) -> AnyElement {
         v_flex()
             .gap_2()
             .child(
@@ -196,16 +185,11 @@ impl StagePanel {
                     ))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(StageEvent::RerunReview))),
             )
-            .child(self.render_findings(stage, window, cx))
+            .child(self.render_findings(stage, cx))
             .into_any_element()
     }
 
-    fn render_findings(
-        &self,
-        stage: &StageConfig,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_findings(&self, stage: &StageConfig, cx: &Context<Self>) -> AnyElement {
         let findings = match &self.files.findings {
             None => return muted("Waiting for the review\u{2026}", cx),
             Some(Err(error)) => {
@@ -223,7 +207,7 @@ impl StagePanel {
                 findings
                     .iter()
                     .enumerate()
-                    .map(|(index, finding)| self.render_finding(index, finding, window, cx)),
+                    .map(|(index, finding)| self.render_finding(index, finding, cx)),
             )
             .when(!gate_open(stage, state, Some(findings)), |this| {
                 this.child(muted("Next unlocks when every finding is triaged", cx))
@@ -231,13 +215,7 @@ impl StagePanel {
             .into_any_element()
     }
 
-    fn render_finding(
-        &self,
-        index: usize,
-        finding: &Finding,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_finding(&self, index: usize, finding: &Finding, cx: &Context<Self>) -> AnyElement {
         let asking = self.asking == Some(Asking::Finding(finding.id.clone()));
         v_flex()
             .gap_1()
@@ -255,7 +233,7 @@ impl StagePanel {
             .child(div().text_sm().child(finding.body.clone()))
             .child(render_finding_buttons(index, &finding.id, cx))
             .when(asking, |this| {
-                this.child(self.render_ask_row(("finding-send", index), window, cx))
+                this.child(self.render_ask_row(("finding-send", index), cx))
             })
             .into_any_element()
     }
@@ -287,7 +265,6 @@ impl StagePanel {
     pub(super) fn render_ask_row(
         &self,
         send_id: (&'static str, usize),
-        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         h_flex()
@@ -296,11 +273,7 @@ impl StagePanel {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.ask_input).small().focus_glow(
-                        &self.ask_input.focus_handle(cx),
-                        window,
-                        cx,
-                    )),
+                    .child(Input::new(&self.ask_input).small()),
             )
             .child(
                 Button::new(send_id)
@@ -312,7 +285,7 @@ impl StagePanel {
             .into_any_element()
     }
 
-    pub(super) fn render_mr(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_mr(&self, cx: &Context<Self>) -> AnyElement {
         match &self.files.mr_draft {
             None => return muted("Waiting for the MR draft\u{2026}", cx),
             Some(Err(error)) => return muted(format!("Could not read the MR draft: {error}"), cx),
@@ -320,31 +293,23 @@ impl StagePanel {
         }
         v_flex()
             .gap_2()
-            .child(self.render_mr_inputs(window, cx))
+            .child(self.render_mr_inputs(cx))
             .child(self.render_open_mr(cx))
             .children(self.mr_status().map(|status| muted(status, cx)))
             .children(self.render_memory(cx))
             .into_any_element()
     }
 
-    fn render_mr_inputs(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn render_mr_inputs(&self, cx: &Context<Self>) -> impl IntoElement {
         let inputs = &self.mr_inputs;
         v_flex()
             .gap_2()
             .child(label("Commit message", cx))
-            .child(Textarea::new(&inputs.commit_message).focus_glow(
-                &inputs.commit_message.focus_handle(cx),
-                window,
-                cx,
-            ))
+            .child(Textarea::new(&inputs.commit_message))
             .child(label("Title", cx))
-            .child(Input::new(&inputs.title).focus_glow(&inputs.title.focus_handle(cx), window, cx))
+            .child(Input::new(&inputs.title))
             .child(label("Description", cx))
-            .child(Textarea::new(&inputs.body).focus_glow(
-                &inputs.body.focus_handle(cx),
-                window,
-                cx,
-            ))
+            .child(Textarea::new(&inputs.body))
     }
 
     fn render_open_mr(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -353,7 +318,6 @@ impl StagePanel {
             .label("Commit & open MR")
             .small()
             .primary()
-            .when(!sent, |button| button.glow(cx))
             .disabled(sent)
             .on_click(cx.listener(|this, _, _, cx| this.open_mr(cx)))
     }
@@ -427,7 +391,6 @@ fn render_memory_buttons(cx: &Context<StagePanel>) -> impl IntoElement {
                 .label("Accept")
                 .xsmall()
                 .primary()
-                .glow(cx)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(StageEvent::AcceptMemory))),
         )
         .child(

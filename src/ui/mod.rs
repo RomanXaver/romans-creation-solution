@@ -1,11 +1,9 @@
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{
-    AnyElement, App, Context, FocusHandle, IntoElement as _, ParentElement as _, SharedString,
-    Styled, Window, div,
+    AnyElement, App, Context, IntoElement as _, ParentElement as _, SharedString, Styled, Window,
+    div,
 };
-
-use crate::theme;
 
 pub mod agent_view;
 pub mod app_view;
@@ -59,21 +57,3 @@ pub fn error_banner(error: SharedString, cx: &App) -> AnyElement {
         .child(error)
         .into_any_element()
 }
-
-pub trait Glow: Styled + Sized {
-    fn glow(self, cx: &App) -> Self {
-        match theme::glow(cx) {
-            Some(shadow) => self.shadow(vec![shadow]),
-            None => self,
-        }
-    }
-
-    fn focus_glow(self, focus: &FocusHandle, window: &Window, cx: &App) -> Self {
-        if !focus.is_focused(window) {
-            return self;
-        }
-        self.glow(cx)
-    }
-}
-
-impl<T: Styled> Glow for T {}

@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow, bail};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Theme, ThemeConfig};
-use gpui_kit::{App, BoxShadow, Global, Hsla, Rgba, SharedString, Window, WindowAppearance, px};
+use gpui_kit::{App, Global, Hsla, Rgba, SharedString, Window, WindowAppearance};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use toml::Value as TomlValue;
@@ -14,15 +14,9 @@ use crate::{paths, store};
 
 pub const SYSTEM: &str = "System";
 
-const BUILTIN_FILES: [&str; 3] = [
-    include_str!("../../themes/system.toml"),
-    include_str!("../../themes/dune.toml"),
-    include_str!("../../themes/cyberpunk.toml"),
-];
+const BUILTIN_FILES: [&str; 1] = [include_str!("../../themes/system.toml")];
 
 const BRIGHT_GAIN: f32 = 0.15;
-const GLOW_OPACITY: f32 = 0.35;
-const GLOW_BLUR: f32 = 12.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,8 +56,6 @@ pub struct Palette {
     pub diff_add_bg: Rgba,
     pub diff_remove_bg: Rgba,
     pub syntax: Syntax,
-    #[serde(default)]
-    pub glow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -329,21 +321,15 @@ pub fn current_name(cx: &App) -> &str {
     &cx.global::<Current>().name
 }
 
-pub fn glow(cx: &App) -> Option<BoxShadow> {
-    let palette = current(cx);
-    palette.glow.then(|| glow_shadow(palette))
-}
-
-fn glow_shadow(palette: &Palette) -> BoxShadow {
-    BoxShadow::new(px(0.), px(0.), palette.accent.opacity(GLOW_OPACITY).into())
-        .blur_radius(px(GLOW_BLUR))
-}
-
 pub fn gpui_config(name: &str, palette: &Palette) -> ThemeConfig {
     let mode = mode_name(palette.mode);
     serde_json::from_value(json!({
         "name": name,
         "mode": mode,
+        "font.family": "Arial",
+        "radius": 0,
+        "radius.lg": 0,
+        "shadow": false,
         "colors": gpui_colors(palette),
         "highlight": highlight(palette),
     }))
@@ -575,7 +561,37 @@ fn highlight(p: &Palette) -> Map<String, Value> {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::px;
+
     use super::*;
+
+    const SAND: &str = r##"name = "Sand"
+mode = "light"
+bg = "#EFE4D2"
+panel = "#E6D7BF"
+elevated = "#F6EEE1"
+border = "#D2BE9E"
+text = "#3B2F22"
+text_bright = "#241B12"
+muted = "#6E5A44"
+accent = "#B5541C"
+accent_2 = "#2F5E6B"
+on_accent = "#FFF8EE"
+selection = "#D9C29A"
+success = "#5B7A2E"
+warning = "#A86B00"
+danger = "#A63A2A"
+diff_add_bg = "#DCE5C2"
+diff_remove_bg = "#EED0C2"
+
+[syntax]
+keyword = "#A0441A"
+type = "#7A5A1E"
+function = "#2F5E6B"
+string = "#5B7A2E"
+number = "#8C4A2F"
+comment = "#8F7A5E"
+"##;
 
     fn builtin(name: &str) -> ThemeEntry {
         builtin_themes()
@@ -597,12 +613,90 @@ mod tests {
     }
 
     #[test]
-    fn builtin_themes_are_system_dune_and_cyberpunk_in_order() {
+    fn the_only_builtin_theme_is_system() {
         let names: Vec<String> = builtin_themes()
             .into_iter()
             .map(|entry| entry.name)
             .collect();
-        assert_eq!(names, [SYSTEM, "Dune", "Cyberpunk"]);
+        assert_eq!(names, [SYSTEM]);
+    }
+
+    fn palette(mode: Mode, colors: [&str; 22]) -> Palette {
+        let [
+            bg,
+            panel,
+            elevated,
+            border,
+            text,
+            text_bright,
+            muted,
+            accent,
+            accent_2,
+            on_accent,
+            selection,
+            success,
+            warning,
+            danger,
+            diff_add_bg,
+            diff_remove_bg,
+            keyword,
+            type_,
+            function,
+            string,
+            number,
+            comment,
+        ] = colors.map(|value| Rgba::try_from(value).unwrap());
+        Palette {
+            mode,
+            bg,
+            panel,
+            elevated,
+            border,
+            text,
+            text_bright,
+            muted,
+            accent,
+            accent_2,
+            on_accent,
+            selection,
+            success,
+            warning,
+            danger,
+            diff_add_bg,
+            diff_remove_bg,
+            syntax: Syntax {
+                keyword,
+                type_,
+                function,
+                string,
+                number,
+                comment,
+            },
+        }
+    }
+
+    #[test]
+    fn system_palettes_use_the_plain_colors() {
+        let system = builtin(SYSTEM);
+        let light = palette(
+            Mode::Light,
+            [
+                "#FFFFFF", "#F4F4F4", "#FFFFFF", "#808080", "#000080", "#00004D", "#4D4D80",
+                "#551A8B", "#0000EE", "#FFFFFF", "#E0E0F0", "#006400", "#8B6508", "#B00000",
+                "#E6F4E6", "#F8E6E6", "#551A8B", "#000080", "#0000EE", "#006400", "#8B0000",
+                "#808080",
+            ],
+        );
+        let dark = palette(
+            Mode::Dark,
+            [
+                "#000000", "#0F0F0F", "#1A1A1A", "#808080", "#C8C8FF", "#FFFFFF", "#9999B3",
+                "#C9A0FF", "#8AB4FF", "#000000", "#2A2A44", "#7CCF7C", "#E0B050", "#FF7070",
+                "#0F2A0F", "#2A0F0F", "#C9A0FF", "#C8C8FF", "#8AB4FF", "#7CCF7C", "#FF9A9A",
+                "#8A8A8A",
+            ],
+        );
+        assert_eq!((system.light, system.dark), (light, Some(dark)));
     }
 
     #[test]
@@ -613,48 +707,24 @@ mod tests {
     }
 
     #[test]
-    fn dune_is_light_and_cyberpunk_is_dark_with_glow() {
-        let dune = builtin("Dune");
-        let cyberpunk = builtin("Cyberpunk");
-        assert_eq!((dune.light.mode, dune.light.glow), (Mode::Light, false));
-        assert_eq!(
-            (cyberpunk.light.mode, cyberpunk.light.glow),
-            (Mode::Dark, true)
-        );
-        assert_eq!(cyberpunk.light.accent, Rgba::try_from("#8452FF").unwrap());
-        assert_eq!(
-            cyberpunk.light.syntax.type_,
-            Rgba::try_from("#22D3EE").unwrap()
-        );
-    }
-
-    #[test]
     fn a_theme_missing_a_token_names_it() {
-        let error = parse_theme(&include_str!("../../themes/dune.toml").replace("panel =", "# "))
-            .unwrap_err();
+        let error = parse_theme(&SAND.replace("panel =", "# ")).unwrap_err();
         assert!(error.to_string().contains("panel"), "{error}");
     }
 
     #[test]
     fn a_theme_without_mode_is_rejected() {
-        let error =
-            parse_theme(&include_str!("../../themes/dune.toml").replace("mode = \"light\"", ""))
-                .unwrap_err();
+        let error = parse_theme(&SAND.replace("mode = \"light\"", "")).unwrap_err();
         assert!(error.to_string().contains("mode"), "{error}");
     }
 
     #[test]
     fn user_themes_load_and_broken_files_become_one_line_notices() {
         let dir = tempfile::tempdir().unwrap();
-        let dune = include_str!("../../themes/dune.toml");
-        std::fs::write(
-            dir.path().join("sand.toml"),
-            dune.replace("name = \"Dune\"", "name = \"Sand\""),
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("sand.toml"), SAND).unwrap();
         std::fs::write(
             dir.path().join("broken.toml"),
-            dune.replace("accent_2 =", "# "),
+            SAND.replace("accent_2 =", "# "),
         )
         .unwrap();
         std::fs::write(dir.path().join("notes.txt"), "not a theme").unwrap();
@@ -674,7 +744,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("mine.toml"),
-            include_str!("../../themes/dune.toml"),
+            include_str!("../../themes/system.toml"),
         )
         .unwrap();
 
@@ -683,13 +753,13 @@ mod tests {
         assert!(entries.is_empty());
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("mine.toml"), "{}", notices[0]);
-        assert!(notices[0].contains("\"Dune\""), "{}", notices[0]);
+        assert!(notices[0].contains("\"System\""), "{}", notices[0]);
     }
 
     #[test]
     fn a_theme_with_only_one_mode_table_explains_the_flat_layout() {
-        let flat = include_str!("../../themes/dune.toml")
-            .replace("name = \"Dune\"\n", "")
+        let flat = SAND
+            .replace("name = \"Sand\"\n", "")
             .replace("mode = \"light\"\n", "");
         for table in ["light", "dark"] {
             let nested = format!(
@@ -726,9 +796,10 @@ mod tests {
 
     #[test]
     fn no_choice_gives_system_and_a_known_name_gives_that_theme() {
-        let entries = builtin_themes();
+        let mut entries = builtin_themes();
+        entries.push(parse_theme(SAND).unwrap());
         assert_eq!(find_theme(&entries, None), (&entries[0], None));
-        assert_eq!(find_theme(&entries, Some("Dune")).0.name, "Dune");
+        assert_eq!(find_theme(&entries, Some("Sand")), (&entries[1], None));
     }
 
     #[test]
@@ -740,9 +811,9 @@ mod tests {
 
     #[test]
     fn single_mode_themes_ignore_the_macos_appearance() {
-        let dune = builtin("Dune");
-        assert_eq!(palette_for(&dune, true), &dune.light);
-        assert_eq!(palette_for(&dune, false), &dune.light);
+        let sand = parse_theme(SAND).unwrap();
+        assert_eq!(palette_for(&sand, true), &sand.light);
+        assert_eq!(palette_for(&sand, false), &sand.light);
     }
 
     #[test]
@@ -787,7 +858,7 @@ mod tests {
 
     #[test]
     fn ansi_palette_maps_dark_themes_onto_tokens() {
-        let palette = builtin("Cyberpunk").light;
+        let palette = builtin(SYSTEM).dark.unwrap();
         let ansi = ansi_palette(&palette);
         assert_eq!(
             ansi[..8],
@@ -806,14 +877,14 @@ mod tests {
 
     #[test]
     fn ansi_palette_swaps_black_and_white_on_light_themes() {
-        let palette = builtin("Dune").light;
+        let palette = builtin(SYSTEM).light;
         let ansi = ansi_palette(&palette);
         assert_eq!((ansi[0], ansi[7]), (palette.text, palette.bg));
     }
 
     #[test]
     fn bright_ansi_colors_are_about_15_percent_lighter() {
-        let ansi = ansi_palette(&builtin("Cyberpunk").light);
+        let ansi = ansi_palette(&builtin(SYSTEM).dark.unwrap());
         for index in 0..8 {
             let gain = lightness(ansi[index + 8]) - lightness(ansi[index]);
             let expected = 0.15_f32.min(1. - lightness(ansi[index]));
@@ -859,7 +930,7 @@ mod tests {
 
     #[test]
     fn syntax_colors_come_from_the_palette_and_unlisted_kinds_use_text_or_muted() {
-        let palette = builtin("Cyberpunk").light;
+        let palette = builtin(SYSTEM).dark.unwrap();
         let theme = gpui_theme(&palette);
         let color = |kind: &str| theme.highlight_theme.style(kind).unwrap().color.unwrap();
         assert_same(color("keyword"), palette.syntax.keyword);
@@ -871,11 +942,23 @@ mod tests {
     }
 
     #[test]
-    fn glow_shadow_is_soft_accent() {
-        let palette = builtin("Cyberpunk").light;
-        let shadow = glow_shadow(&palette);
-        let color = Rgba::from(shadow.color);
-        assert!(color.a < 0.5);
-        assert!((color.r - palette.accent.r).abs() < 0.01);
+    fn gpui_config_uses_arial_for_the_ui_and_keeps_the_mono_font() {
+        let config = gpui_config(SYSTEM, &builtin(SYSTEM).light);
+        assert_eq!(config.font_family.as_deref(), Some("Arial"));
+        assert_eq!(config.mono_font_family, None);
+    }
+
+    #[test]
+    fn gpui_theme_has_square_corners() {
+        let radius = gpui_theme(&builtin(SYSTEM).light).radius_tokens();
+        assert_eq!([radius.sm, radius.md, radius.lg, radius.xl], [px(0.); 4]);
+    }
+
+    #[test]
+    fn gpui_theme_has_no_shadows() {
+        let theme = gpui_theme(&builtin(SYSTEM).dark.unwrap());
+        let shadow = theme.shadow_tokens();
+        assert!(!theme.shadow);
+        assert!(shadow.sm.is_empty() && shadow.md.is_empty() && shadow.lg.is_empty());
     }
 }

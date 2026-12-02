@@ -21,7 +21,6 @@ use crate::stages::flow::{self, StageMark, StagePaths, TaskFiles, stage_to_start
 use crate::stages::workflow::Workflow;
 use crate::stages::{StageKind, StageMove, active_stage, stage_kind};
 use crate::theme;
-use crate::ui::Glow as _;
 use crate::ui::notify_error;
 
 const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -323,7 +322,6 @@ impl StagePanel {
                         .border_color(palette.accent)
                         .text_color(palette.on_accent)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .glow(cx)
                         .child(stage.name.clone()),
                     StageMark::Done => chip
                         .border_color(cx.theme().success)
@@ -368,23 +366,22 @@ impl StagePanel {
                 .label(format!("Start {}", stage.name))
                 .small()
                 .primary()
-                .glow(cx)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(StageEvent::StartStage)))
                 .into_any_element(),
         )
     }
 
-    fn render_stage_body(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+    fn render_stage_body(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let stage = active_stage(&self.workflow, &self.task)?;
         Some(match stage_kind(stage) {
-            StageKind::Plan => self.render_plan(window, cx),
+            StageKind::Plan => self.render_plan(cx),
             StageKind::Tdd => self.render_tdd(stage, cx),
-            StageKind::Review => self.render_review(stage, window, cx),
-            StageKind::Mr => self.render_mr(window, cx),
+            StageKind::Review => self.render_review(stage, cx),
+            StageKind::Mr => self.render_mr(cx),
         })
     }
 
-    fn render_feature(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn render_feature(&self, cx: &Context<Self>) -> AnyElement {
         v_flex()
             .size_full()
             .gap_3()
@@ -398,7 +395,7 @@ impl StagePanel {
                     .min_h_0()
                     .gap_2()
                     .overflow_y_scroll()
-                    .children(self.render_stage_body(window, cx)),
+                    .children(self.render_stage_body(cx)),
             )
             .into_any_element()
     }
@@ -408,7 +405,7 @@ impl Render for StagePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.task.kind {
             TaskKind::Review { number } => self.render_review_task(number, window, cx),
-            TaskKind::Feature | TaskKind::Main => self.render_feature(window, cx),
+            TaskKind::Feature | TaskKind::Main => self.render_feature(cx),
         }
     }
 }

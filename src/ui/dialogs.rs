@@ -8,12 +8,11 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px,
 };
 
-use crate::ui::Glow as _;
 use crate::worktree::WorktreeInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +41,7 @@ fn open_input_dialog(
     width: f32,
     window: &mut Window,
     cx: &mut App,
-    content: impl Fn(&Entity<InputState>, &mut Window, &mut App) -> AnyElement + 'static,
+    content: impl Fn(&Entity<InputState>) -> AnyElement + 'static,
     on_submit: impl Fn(String, &mut Window, &mut App) + 'static,
 ) {
     let input = cx.new(|cx| InputState::new(window, cx).placeholder(prompt.placeholder));
@@ -57,12 +56,9 @@ fn open_input_dialog(
         dialog
             .title(prompt.title)
             .w(px(width))
-            .child(content(&input, window, cx))
+            .child(content(&input))
             .footer(cancel_ok_footer(
-                Button::new("submit")
-                    .label(prompt.action)
-                    .primary()
-                    .glow(cx),
+                Button::new("submit").label(prompt.action).primary(),
             ))
             .on_ok(move |_, window, cx| {
                 let text = input_for_ok.read(cx).value().trim().to_string();
@@ -73,10 +69,6 @@ fn open_input_dialog(
                 true
             })
     });
-}
-
-fn glowing_input(input: &Entity<InputState>, window: &mut Window, cx: &mut App) -> Input {
-    Input::new(input).focus_glow(&input.focus_handle(cx), window, cx)
 }
 
 pub fn open_issue_dialog(
@@ -100,15 +92,11 @@ pub fn open_issue_dialog(
         ISSUE_DIALOG_WIDTH,
         window,
         cx,
-        move |title, window, cx| {
+        move |title| {
             v_flex()
                 .gap_3()
-                .child(glowing_input(title, window, cx))
-                .child(Textarea::new(&description).focus_glow(
-                    &description.focus_handle(cx),
-                    window,
-                    cx,
-                ))
+                .child(Input::new(title))
+                .child(Textarea::new(&description))
                 .into_any_element()
         },
         move |title, window, cx| {
@@ -129,7 +117,7 @@ pub fn open_text_dialog(
         TEXT_DIALOG_WIDTH,
         window,
         cx,
-        |input, window, cx| glowing_input(input, window, cx).into_any_element(),
+        |input| Input::new(input).into_any_element(),
         on_submit,
     );
 }

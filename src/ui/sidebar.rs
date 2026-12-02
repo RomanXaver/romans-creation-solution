@@ -7,7 +7,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, Window, div, px,
 };
 
 use crate::agents::hub::{AgentHub, TaskAgentStatus};
@@ -25,11 +26,11 @@ pub fn render_sidebar(
 ) -> impl IntoElement + use<> {
     let selection = state.selection.as_ref();
     let top = SidebarMenu::new().children([
-        SidebarMenuItem::new("Terminal")
+        link_item("Terminal")
             .icon(IconName::SquareTerminal)
             .active(selection == Some(&Selection::Terminal))
             .on_click(select_handler(view, Selection::Terminal)),
-        SidebarMenuItem::new("Needs you")
+        link_item("Needs you")
             .icon(IconName::Inbox)
             .active(selection == Some(&Selection::NeedsYou))
             .suffix(move |_, cx| {
@@ -46,7 +47,7 @@ pub fn render_sidebar(
         .map(|workspace| workspace_block(workspace, selection, view, hub.read(cx), cx))
         .collect();
     let settings = SidebarMenu::new().child(
-        SidebarMenuItem::new("Settings")
+        link_item("Settings")
             .icon(IconName::Settings)
             .active(selection == Some(&Selection::Settings))
             .on_click(select_handler(view, Selection::Settings)),
@@ -204,7 +205,7 @@ impl WorktreeCard {
                 h_flex()
                     .gap_2()
                     .justify_between()
-                    .child(div().flex_1().truncate().child(self.title))
+                    .child(div().flex_1().truncate().underline().child(self.title))
                     .when_some(self.dot, |this, color| {
                         this.child(div().flex_shrink_0().size_2().rounded_full().bg(color))
                     }),
@@ -257,7 +258,7 @@ fn workspace_block(
     cx: &App,
 ) -> WorkspaceBlock {
     let id = workspace.id;
-    let row = SidebarMenuItem::new(workspace.name.clone())
+    let row = link_item(workspace.name.clone())
         .icon(if workspace.expanded {
             IconName::ChevronDown
         } else {
@@ -339,11 +340,15 @@ fn child_item(
     selection: Option<&Selection>,
     view: &Entity<AppView>,
 ) -> SidebarMenuItem {
-    SidebarMenuItem::new(label)
+    link_item(label)
         .icon(icon)
         .pl_6()
         .active(selection == Some(&target))
         .on_click(select_handler(view, target))
+}
+
+fn link_item(label: impl Into<SharedString>) -> SidebarMenuItem {
+    SidebarMenuItem::new(label).label_style(StyleRefinement::default().underline())
 }
 
 fn select_handler(
@@ -373,7 +378,7 @@ mod tests {
 
     #[test]
     fn each_agent_status_has_its_own_dot_color() {
-        let palette = builtin_themes()[2].light;
+        let palette = builtin_themes()[0].light;
         let mut theme = Theme::default();
         theme.apply_config(&Rc::new(gpui_config("Test", &palette)));
 

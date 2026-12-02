@@ -309,6 +309,7 @@ impl MergeRequestsView {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
+                                    .underline()
                                     .child(mr.title.clone()),
                             ),
                     )
