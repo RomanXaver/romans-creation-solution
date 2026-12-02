@@ -679,6 +679,38 @@ pub fn review_body(verdict: ReviewVerdict, body: &str, comments: &[DraftComment]
     json!({ "event": event, "body": body, "comments": comments })
 }
 
+pub fn issue_comment_args(_owner_repo: &str, _number: u64) -> Vec<String> {
+    todo!()
+}
+
+pub fn comment_input(_body: &str) -> Value {
+    todo!()
+}
+
+pub fn conversation_args(_owner_repo: &str, _number: u64) -> Vec<String> {
+    todo!()
+}
+
+pub fn parse_conversation(_json: &str) -> Result<Vec<Comment>> {
+    todo!()
+}
+
+pub fn line_comment_args(_owner_repo: &str, _number: u64) -> Vec<String> {
+    todo!()
+}
+
+pub fn line_comment_input(_comment: &DraftComment, _commit_id: &str) -> Value {
+    todo!()
+}
+
+pub fn thread_reply_args() -> Vec<String> {
+    todo!()
+}
+
+pub fn thread_reply_input(_thread_id: &str, _body: &str) -> Value {
+    todo!()
+}
+
 fn search_query(owner_repo: &str, filter: &str) -> String {
     format!("repo:{owner_repo} is:pr {filter}")
 }
@@ -1307,5 +1339,139 @@ mod tests {
     #[test]
     fn head_ref_is_the_pull_head() {
         assert_eq!(GitHub::new(PathBuf::new()).head_ref(12), "pull/12/head");
+    }
+
+    const BODY: &str = "Looks good --body \"$(id)\"";
+
+    fn without_body(args: &[String]) -> bool {
+        !args.iter().any(|arg| arg.contains(BODY))
+    }
+
+    #[test]
+    fn issue_comment_posts_the_body_as_input() {
+        let args = issue_comment_args("acme/shop", 7);
+        let input = comment_input(BODY);
+
+        assert_eq!(
+            args,
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/shop/issues/7/comments",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn conversation_lists_issue_comments_oldest_first() {
+        let args = conversation_args("acme/shop", 12);
+        let comments = parse_conversation(&fixture("pr_comments.json")).unwrap();
+
+        assert_eq!(args[0], "api");
+        assert!(
+            args.iter()
+                .any(|arg| arg.starts_with("repos/acme/shop/issues/12/comments"))
+        );
+        assert_eq!(
+            comments,
+            [
+                Comment {
+                    author: "bob".to_string(),
+                    body: "Can you add a screenshot?".to_string(),
+                    created_at: "2026-11-20T09:00:00Z".to_string(),
+                },
+                Comment {
+                    author: "alice".to_string(),
+                    body: "Added one to the description.".to_string(),
+                    created_at: "2026-11-20T10:30:00Z".to_string(),
+                },
+                Comment {
+                    author: "carol".to_string(),
+                    body: "Thanks, looks good.".to_string(),
+                    created_at: "2026-11-21T08:15:00Z".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_request_comment_posts_the_body_as_input() {
+        let args = issue_comment_args("acme/shop", 12);
+        let input = comment_input(BODY);
+
+        assert_eq!(
+            args,
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/shop/issues/12/comments",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn line_comment_posts_a_review_comment_with_the_body_as_input() {
+        let comment = DraftComment {
+            path: "src/cart.rs".to_string(),
+            line: 40,
+            old_line: None,
+            side: DiffSide::New,
+            body: BODY.to_string(),
+        };
+
+        let args = line_comment_args("acme/shop", 12);
+        let input = line_comment_input(&comment, "abc123");
+
+        assert_eq!(
+            args,
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/shop/pulls/12/comments",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(
+            input,
+            json!({
+                "body": BODY,
+                "commit_id": "abc123",
+                "path": "src/cart.rs",
+                "line": 40,
+                "side": "RIGHT",
+            })
+        );
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn thread_reply_posts_to_the_thread() {
+        let args = thread_reply_args();
+        let input = thread_reply_input("PRRT_kwDOA1", BODY);
+
+        assert_eq!(args, ["api", "graphql", "--input", "-"]);
+        assert!(
+            input["query"]
+                .as_str()
+                .unwrap()
+                .contains("addPullRequestReviewThreadReply")
+        );
+        assert_eq!(
+            input["variables"],
+            json!({ "threadId": "PRRT_kwDOA1", "body": BODY })
+        );
+        assert!(without_body(&args));
     }
 }

@@ -121,6 +121,14 @@ fn thread_notes(threads: &[ReviewThread]) -> Vec<DiffNote> {
     threads.iter().filter_map(thread_note).collect()
 }
 
+#[allow(dead_code)]
+pub(crate) fn line_comment_draft(
+    _position: &DiffLinePosition,
+    _body: &str,
+) -> provider::DraftComment {
+    todo!()
+}
+
 impl MergeRequestsView {
     pub fn new(
         repo_path: PathBuf,
@@ -589,7 +597,7 @@ impl Render for MergeRequestsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{Comment, MrState};
+    use crate::provider::{Comment, DraftComment, MrState};
 
     fn comment(author: &str, body: &str) -> Comment {
         Comment {
@@ -721,5 +729,36 @@ mod tests {
         assert!(can_resolve_conflicts(&conflicted));
         assert!(!can_resolve_conflicts(&fork));
         assert!(!can_resolve_conflicts(&merge_request()));
+    }
+
+    #[test]
+    fn a_line_click_becomes_a_comment_draft_on_that_side_and_line() {
+        let old = DiffLinePosition::new("src/cart.rs", PaneSide::Original, 7);
+        let new = DiffLinePosition::new("src/cart.rs", PaneSide::Modified, 9);
+
+        let drafts = [
+            line_comment_draft(&old, "Why removed?"),
+            line_comment_draft(&new, "Rename this"),
+        ];
+
+        assert_eq!(
+            drafts,
+            [
+                DraftComment {
+                    path: "src/cart.rs".to_string(),
+                    line: 7,
+                    old_line: None,
+                    side: DiffSide::Old,
+                    body: "Why removed?".to_string(),
+                },
+                DraftComment {
+                    path: "src/cart.rs".to_string(),
+                    line: 9,
+                    old_line: None,
+                    side: DiffSide::New,
+                    body: "Rename this".to_string(),
+                },
+            ]
+        );
     }
 }

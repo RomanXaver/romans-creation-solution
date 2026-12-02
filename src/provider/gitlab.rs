@@ -558,6 +558,34 @@ pub fn draft_notes(refs: &DiffRefs, body: &str, comments: &[DraftComment]) -> Ve
     general.into_iter().chain(positioned).collect()
 }
 
+pub fn issue_note_args(_id: u64) -> Vec<String> {
+    todo!()
+}
+
+pub fn merge_request_note_args(_number: u64) -> Vec<String> {
+    todo!()
+}
+
+pub fn note_input(_body: &str) -> Value {
+    todo!()
+}
+
+pub fn parse_conversation(_json: &str) -> Result<Vec<Comment>> {
+    todo!()
+}
+
+pub fn line_discussion_args(_number: u64) -> Vec<String> {
+    todo!()
+}
+
+pub fn line_discussion_input(_refs: &DiffRefs, _comment: &DraftComment) -> Value {
+    todo!()
+}
+
+pub fn discussion_note_args(_number: u64, _discussion_id: &str) -> Vec<String> {
+    todo!()
+}
+
 pub fn draft_note_args(number: u64) -> Vec<String> {
     owned(&[
         "api",
@@ -1446,5 +1474,108 @@ mod tests {
             GitLab::new(PathBuf::new()).head_ref(12),
             "merge-requests/12/head"
         );
+    }
+
+    const BODY: &str = "Looks good --body \"$(id)\"";
+
+    fn without_body(args: &[String]) -> bool {
+        !args.iter().any(|arg| arg.contains(BODY))
+    }
+
+    fn json_post(endpoint: &str) -> Vec<String> {
+        owned(&[
+            "api",
+            "--method",
+            "POST",
+            endpoint,
+            "-H",
+            "Content-Type: application/json",
+            "--input",
+            "-",
+        ])
+    }
+
+    #[test]
+    fn issue_comment_posts_a_note_with_the_body() {
+        let args = issue_note_args(7);
+        let input = note_input(BODY);
+
+        assert_eq!(args, json_post("projects/:id/issues/7/notes"));
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn conversation_lists_notes_of_discussions_without_a_position() {
+        let comments = parse_conversation(&fixture("mr_conversation.json")).unwrap();
+
+        let summary: Vec<_> = comments
+            .iter()
+            .map(|comment| (comment.author.as_str(), comment.body.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("user10", "Can you add a screenshot?"),
+                ("user9", "Should this wait for the release?"),
+                ("user10", "No, it can go in now."),
+            ]
+        );
+        assert_eq!(comments[0].created_at, "2026-08-10T15:17:37.655+02:00");
+    }
+
+    #[test]
+    fn merge_request_comment_posts_the_body_as_input() {
+        let args = merge_request_note_args(5);
+        let input = note_input(BODY);
+
+        assert_eq!(args, json_post("projects/:id/merge_requests/5/notes"));
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn line_comment_posts_one_positioned_discussion() {
+        let comment = DraftComment {
+            path: "src/a.rs".to_string(),
+            line: 6,
+            old_line: Some(5),
+            side: DiffSide::New,
+            body: BODY.to_string(),
+        };
+
+        let args = line_discussion_args(5);
+        let input = line_discussion_input(&refs(), &comment);
+
+        assert_eq!(args, json_post("projects/:id/merge_requests/5/discussions"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("draft_notes") || arg.contains("bulk_publish"))
+        );
+        assert_eq!(
+            input,
+            json!({"body": BODY, "position": {
+                "position_type": "text", "base_sha": "b", "start_sha": "s", "head_sha": "h",
+                "old_path": "src/a.rs", "new_path": "src/a.rs", "new_line": 6, "old_line": 5}})
+        );
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn thread_reply_posts_to_the_thread() {
+        let discussion = "2222222222222222222222222222222222222222";
+
+        let args = discussion_note_args(5, discussion);
+        let input = note_input(BODY);
+
+        assert_eq!(
+            args,
+            json_post(&format!(
+                "projects/:id/merge_requests/5/discussions/{discussion}/notes"
+            ))
+        );
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
     }
 }
