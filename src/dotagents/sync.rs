@@ -211,4 +211,34 @@ mod tests {
         assert!(!r.clone.join(".git/rebase-merge").exists());
         assert_eq!(r.clone_status(), "");
     }
+
+    #[test]
+    fn a_new_untracked_skill_does_not_block_the_pull_after_merge() {
+        let r = remote();
+        r.write("skills/new/SKILL.md", "new skill\n");
+        r.push_commit("skills/new/SKILL.md", "new skill\n");
+
+        let pulled = pull(&r.clone).unwrap();
+
+        assert_eq!(pulled, 1);
+        assert_eq!(
+            std::fs::read_to_string(r.clone.join("skills/new/SKILL.md")).unwrap(),
+            "new skill\n"
+        );
+        assert_eq!(r.clone_status(), "");
+    }
+
+    #[test]
+    fn an_untracked_file_that_differs_from_main_is_kept() {
+        let r = remote();
+        r.write("skills/new/SKILL.md", "mine\n");
+        r.push_commit("skills/new/SKILL.md", "theirs\n");
+
+        pull(&r.clone).unwrap_err();
+
+        assert_eq!(
+            std::fs::read_to_string(r.clone.join("skills/new/SKILL.md")).unwrap(),
+            "mine\n"
+        );
+    }
 }

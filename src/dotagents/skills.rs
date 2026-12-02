@@ -146,4 +146,70 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn a_new_skill_gets_its_folder_and_starter_text() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let path = super::create_skill(dir.path(), "plan").unwrap();
+
+        assert_eq!(path, dir.path().join("skills/plan/SKILL.md"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "---\nname: plan\ndescription: \n---\n\n# plan\n"
+        );
+        assert_eq!(
+            list_skills(dir.path()).unwrap(),
+            [Skill {
+                name: "plan".into(),
+                description: "".into(),
+                path,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_skill_name_with_spaces_slashes_or_capitals_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for name in ["my skill", "a/b", "Plan", "", "-x", "x-", ".."] {
+            assert!(
+                super::create_skill(dir.path(), name).is_err(),
+                "{name:?} was accepted"
+            );
+        }
+        assert!(list_skills(dir.path()).unwrap().is_empty());
+        assert!(!dir.path().join("skills/a").exists());
+    }
+
+    #[test]
+    fn an_existing_skill_name_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = create_skill(dir.path(), "plan", "---\nname: plan\n---\nMine.\n");
+
+        assert!(super::create_skill(dir.path(), "plan").is_err());
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "---\nname: plan\n---\nMine.\n"
+        );
+    }
+
+    #[test]
+    fn deleting_a_skill_removes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = create_skill(dir.path(), "plan", "---\nname: plan\n---\n");
+        std::fs::write(dir.path().join("skills/plan/notes.md"), "notes\n").unwrap();
+        create_skill(dir.path(), "tdd", "---\nname: tdd\n---\n");
+
+        delete_skill(&path).unwrap();
+
+        assert!(!dir.path().join("skills/plan").exists());
+        let names: Vec<String> = list_skills(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert_eq!(names, ["tdd"]);
+    }
 }

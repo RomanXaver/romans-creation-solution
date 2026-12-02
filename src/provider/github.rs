@@ -1608,4 +1608,52 @@ mod tests {
             ["bob", "alice", "carol"]
         );
     }
+
+    #[test]
+    fn create_pull_request_args_name_head_base_title_and_body() {
+        assert_eq!(
+            create_pull_request_args("rcs/x", "main", "Update plan", "Body"),
+            [
+                "pr",
+                "create",
+                "--head",
+                "rcs/x",
+                "--base",
+                "main",
+                "--title",
+                "Update plan",
+                "--body",
+                "Body",
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_pull_request_args_use_a_merge_commit_and_delete_the_branch() {
+        assert_eq!(
+            merge_pull_request_args(7),
+            ["pr", "merge", "7", "--merge", "--delete-branch"]
+        );
+    }
+
+    #[test]
+    fn checks_are_read_as_none_pending_passed_or_failed() {
+        assert_eq!(parse_checks("[]").unwrap(), Checks::None);
+        assert_eq!(
+            parse_checks(r#"[{"bucket":"pass"},{"bucket":"pending"}]"#).unwrap(),
+            Checks::Pending
+        );
+        assert_eq!(
+            parse_checks(r#"[{"bucket":"pass"},{"bucket":"skipping"}]"#).unwrap(),
+            Checks::Passed
+        );
+        assert_eq!(
+            parse_checks(r#"[{"bucket":"pass"},{"bucket":"fail"}]"#).unwrap(),
+            Checks::Failed
+        );
+        assert_eq!(
+            parse_checks(r#"[{"bucket":"cancel"},{"bucket":"pass"}]"#).unwrap(),
+            Checks::Failed
+        );
+    }
 }

@@ -1,5 +1,6 @@
 mod links;
 mod memory;
+mod publish;
 mod skills;
 mod sync;
 

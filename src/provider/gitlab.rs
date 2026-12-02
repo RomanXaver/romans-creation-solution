@@ -1646,4 +1646,40 @@ mod tests {
         assert_eq!(input["position"]["new_line"], json!(6));
         assert!(input["position"].get("old_line").is_none());
     }
+
+    #[test]
+    fn create_merge_request_args_name_source_target_title_and_description() {
+        assert_eq!(
+            create_merge_request_args("rcs/x", "main", "Update plan", "Body"),
+            [
+                "mr",
+                "create",
+                "--source-branch",
+                "rcs/x",
+                "--target-branch",
+                "main",
+                "--title",
+                "Update plan",
+                "--description",
+                "Body",
+                "--remove-source-branch",
+                "--yes",
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_when_ready_args_use_auto_merge() {
+        assert_eq!(
+            merge_when_ready_args(7),
+            [
+                "mr",
+                "merge",
+                "7",
+                "--auto-merge",
+                "--remove-source-branch",
+                "--yes"
+            ]
+        );
+    }
 }

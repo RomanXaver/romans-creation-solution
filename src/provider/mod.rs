@@ -887,4 +887,27 @@ mod tests {
         assert_eq!(closing_issue("Closes other/repo#12"), None);
         assert_eq!(closing_issue("Closes #"), None);
     }
+
+    #[test]
+    fn created_number_is_read_from_the_link() {
+        assert_eq!(
+            parse_created_number("https://github.com/o/r/pull/12\n").unwrap(),
+            12
+        );
+        assert_eq!(
+            parse_created_number(
+                "\nCreating merge request for rcs/x into main in o/r\n\n!7 Title (rcs/x)\n https://gitlab.com/o/r/-/merge_requests/7\n\n"
+            )
+            .unwrap(),
+            7
+        );
+        assert_eq!(
+            parse_created_number(
+                "Creating issue in acme/shop\n\nhttps://github.com/acme/shop/issues/42\n"
+            )
+            .unwrap(),
+            42
+        );
+        assert!(parse_created_number("done\n").is_err());
+    }
 }
