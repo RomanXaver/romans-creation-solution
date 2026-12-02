@@ -6,7 +6,9 @@ use anyhow::Result;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::diff::DiffSide;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, h_resizable, resizable_panel, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
@@ -27,6 +29,7 @@ use crate::git::{BranchDelete, Repo};
 use crate::model::TaskId;
 use crate::ui::dialogs::{TextPrompt, open_confirm_dialog, open_text_dialog};
 use crate::ui::diff_pane::DiffPane;
+use crate::ui::panes::{self, Pane};
 
 const LOG_LIMIT: usize = 200;
 const RENAME_NOTICE: &str = "Line staging is not supported for renamed files; press space in Files";
@@ -992,25 +995,30 @@ impl Render for GitView {
             .key_context("GitView")
             .track_focus(&self.focus_handle)
             .size_full();
-        wire_actions(root, cx)
-            .child(
-                v_flex()
-                    .flex_none()
-                    .w(px(340.))
-                    .h_full()
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .children(panels)
-                    .child(hint),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(diff_header)
-                    .child(div().flex_1().min_h_0().child(self.diff.clone())),
-            )
+        let range = Pane::GitPanel.size_range();
+        wire_actions(root, cx).child(
+            h_resizable("git-layout")
+                .on_resize(|state, _, cx| {
+                    if let Some(size) = panes::group_size(state.read(cx).sizes(), 0) {
+                        panes::set_size(Pane::GitPanel, px(size), cx);
+                    }
+                })
+                .child(
+                    resizable_panel()
+                        .size(panes::size(Pane::GitPanel, cx))
+                        .size_range(px(range.start)..px(range.end))
+                        .fixed()
+                        .child(v_flex().size_full().children(panels).child(hint)),
+                )
+                .child(
+                    resizable_panel().child(
+                        v_flex()
+                            .size_full()
+                            .child(diff_header)
+                            .child(div().flex_1().min_h_0().child(self.diff.clone())),
+                    ),
+                ),
+        )
     }
 }
 

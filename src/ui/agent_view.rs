@@ -8,7 +8,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex,
+    h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -27,11 +28,11 @@ use crate::stages::findings::{Finding, line_in_diff};
 use crate::ui::dialogs::open_confirm_dialog;
 use crate::ui::diff_pane::{DiffNote, DiffPane};
 use crate::ui::notify_error;
+use crate::ui::panes::{self, Pane};
 use crate::ui::stage_panel::StagePanel;
 use crate::ui::thread_view::ThreadView;
 use crate::worktree;
 
-const STAGE_PANEL_WIDTH: f32 = 260.;
 const START_PROMPT_WIDTH: f32 = 640.;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -445,17 +446,6 @@ impl AgentView {
             .into_any_element()
     }
 
-    fn render_stage_panel(&self, cx: &Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(STAGE_PANEL_WIDTH))
-            .flex_shrink_0()
-            .h_full()
-            .p_4()
-            .border_l_1()
-            .border_color(cx.theme().border)
-            .child(self.stage_panel.clone())
-    }
-
     fn mark_seen_when_done(&self, thread: &Entity<AgentThread>, cx: &mut Context<Self>) {
         let record = thread.read(cx).record();
         if record.status != ThreadStatus::Done || record.seen {
@@ -516,13 +506,24 @@ impl Render for AgentView {
                 .child(div().flex_1().min_h_0().child(main))
                 .into_any_element(),
         };
-        h_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .child(div().flex_1().min_w_0().h_full().child(center))
-            .when(self.task.kind != TaskKind::Main, |this| {
-                this.child(self.render_stage_panel(cx))
-            })
+        let range = Pane::StagePanel.size_range();
+        div().size_full().bg(cx.theme().background).child(
+            h_resizable("agent-layout")
+                .on_resize(|state, _, cx| {
+                    if let Some(size) = panes::group_size(state.read(cx).sizes(), 1) {
+                        panes::set_size(Pane::StagePanel, px(size), cx);
+                    }
+                })
+                .child(resizable_panel().child(div().size_full().child(center)))
+                .child(
+                    resizable_panel()
+                        .visible(self.task.kind != TaskKind::Main)
+                        .size(panes::size(Pane::StagePanel, cx))
+                        .size_range(px(range.start)..px(range.end))
+                        .fixed()
+                        .child(div().size_full().p_4().child(self.stage_panel.clone())),
+                ),
+        )
     }
 }
 

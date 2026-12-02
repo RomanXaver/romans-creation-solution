@@ -10,7 +10,9 @@ use gpui_kit::component::input::{Editor, EditorState, InputEvent, ShowDocumentHa
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tree::{TreeEvent, TreeState, tree};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, Sizable as _, h_flex, h_resizable, resizable_panel, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
@@ -30,13 +32,13 @@ use crate::lsp::uri_to_path;
 use crate::model::TaskId;
 use crate::ui::dialogs::open_confirm_dialog;
 use crate::ui::notify_error;
+use crate::ui::panes::{self, Pane};
 use crate::ui::task_view;
 use crate::unsaved::KeptOpen;
 use crate::{paths, unsaved};
 
 mod file_tree;
 
-const TREE_WIDTH: f32 = 240.;
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
 const TAB_SIZE: TabSize = TabSize {
     tab_size: 4,
@@ -816,11 +818,7 @@ impl EditorView {
                 })
         });
         div()
-            .w(px(TREE_WIDTH))
-            .flex_shrink_0()
-            .h_full()
-            .border_r_1()
-            .border_color(cx.theme().border)
+            .size_full()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
             .child(tree.text_sm().p_1().h_full())
@@ -982,25 +980,40 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let range = Pane::FileTree.size_range();
         h_flex()
             .key_context("EditorView")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::close_active))
             .size_full()
-            .child(self.render_tree(cx))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .when(!self.tabs.is_empty(), |this| {
-                        this.child(self.render_tab_bar(cx))
+                h_resizable("editor-layout")
+                    .on_resize(|state, _, cx| {
+                        if let Some(size) = panes::group_size(state.read(cx).sizes(), 0) {
+                            panes::set_size(Pane::FileTree, px(size), cx);
+                        }
                     })
-                    .children(self.render_notice(cx))
-                    .children(self.render_kept_bar(cx))
-                    .children(self.render_disk_bar(cx))
-                    .child(div().flex_1().min_h_0().child(self.render_editor(cx))),
+                    .child(
+                        resizable_panel()
+                            .size(panes::size(Pane::FileTree, cx))
+                            .size_range(px(range.start)..px(range.end))
+                            .fixed()
+                            .child(self.render_tree(cx)),
+                    )
+                    .child(
+                        resizable_panel().child(
+                            v_flex()
+                                .size_full()
+                                .when(!self.tabs.is_empty(), |this| {
+                                    this.child(self.render_tab_bar(cx))
+                                })
+                                .children(self.render_notice(cx))
+                                .children(self.render_kept_bar(cx))
+                                .children(self.render_disk_bar(cx))
+                                .child(div().flex_1().min_h_0().child(self.render_editor(cx))),
+                        ),
+                    ),
             )
     }
 }

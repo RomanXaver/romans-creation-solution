@@ -7,13 +7,16 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, h_resizable, resizable_panel,
+    resize_handle, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext as _, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    div, px,
+    AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, DragMoveEvent, ElementId, Empty,
+    Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, px,
 };
 
 use crate::paths;
@@ -22,12 +25,11 @@ use crate::provider::{
 };
 use crate::ui::comment_box::{CommentBox, CommentBoxEvent};
 use crate::ui::diff_pane::{DiffNote, DiffPane, DiffPaneEvent};
+use crate::ui::panes::{self, Pane};
 use crate::ui::{error_banner, show_error, task_view};
 
 const CACHE_KEY: &str = "merge-requests-open";
 const LIST_TITLE: &str = "Open";
-const LIST_WIDTH: f32 = 400.;
-const DESCRIPTION_HEIGHT: f32 = 200.;
 const CONVERSATION_HEIGHT: f32 = 300.;
 const COMMENT_PLACEHOLDER: &str = "Add a comment (Markdown, Cmd+Enter to post)";
 const REPLY_PLACEHOLDER: &str = "Reply (Markdown, Cmd+Enter to post)";
@@ -68,6 +70,7 @@ pub struct MergeRequestsView {
     address_task: Task<()>,
     ready_task: Task<()>,
     comments_task: Task<()>,
+    description_drag: Option<Pixels>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -216,6 +219,7 @@ impl MergeRequestsView {
             address_task: Task::ready(()),
             ready_task: Task::ready(()),
             comments_task: Task::ready(()),
+            description_drag: None,
             _subscriptions: subscriptions,
         };
         view.refresh(window, cx);
@@ -560,6 +564,8 @@ impl MergeRequestsView {
         ListItem::new((LIST_TITLE, ix))
             .px_3()
             .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
             .selected(self.selected == Some(number))
             .child(
                 v_flex()
@@ -702,12 +708,11 @@ impl MergeRequestsView {
         let Some(mr) = self.selected_mr() else {
             return task_view::placeholder("Select a merge request", cx);
         };
-        let header = v_flex()
-            .flex_none()
-            .p_3()
+        let details = v_flex()
+            .px_3()
+            .pt_1()
+            .pb_3()
             .gap_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
             .child(
                 h_flex()
                     .gap_2()
@@ -740,23 +745,75 @@ impl MergeRequestsView {
                         mr.source_branch,
                         mr.target_branch
                     )),
-            )
-            .when(!mr.body.trim().is_empty(), |this| {
-                this.child(
-                    div()
-                        .id("mr-description")
-                        .max_h(px(DESCRIPTION_HEIGHT))
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .child(TextView::markdown(("mr-body", mr.number), mr.body.clone())),
-                )
-            });
+            );
         v_flex()
             .size_full()
-            .child(header)
+            .child(section("Details", cx).border_t_0().child(details))
+            .when(!mr.body.trim().is_empty(), |this| {
+                this.child(section("Description", cx).child(self.render_description(mr, cx)))
+            })
             .child(self.render_conversation(mr.number, cx))
-            .child(div().flex_1().min_h_0().child(self.diff.clone()))
+            .child(
+                section("Changes", cx)
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_h_0().child(self.diff.clone())),
+            )
             .into_any_element()
+    }
+
+    fn render_description(&self, mr: &MergeRequest, cx: &Context<Self>) -> AnyElement {
+        let height = self
+            .description_drag
+            .unwrap_or_else(|| panes::size(Pane::MrDescription, cx));
+        let description = div()
+            .id("mr-description")
+            .max_h(height)
+            .overflow_y_scroll()
+            .px_3()
+            .pt_1()
+            .pb_3()
+            .text_sm()
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ResizeDescription>, _, cx| {
+                    let range = Pane::MrDescription.size_range();
+                    let height = (event.event.position.y - event.bounds.top())
+                        .as_f32()
+                        .clamp(range.start, range.end);
+                    this.description_drag = Some(px(height));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.save_description_height(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.save_description_height(cx)),
+            )
+            .child(TextView::markdown(("mr-body", mr.number), mr.body.clone()));
+        let bottom_edge = div().relative().h_0().child(
+            resize_handle("mr-description-edge", Axis::Vertical).on_drag(
+                ResizeDescription,
+                |drag, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| drag.clone())
+                },
+            ),
+        );
+        v_flex()
+            .child(description)
+            .child(bottom_edge)
+            .into_any_element()
+    }
+
+    fn save_description_height(&mut self, cx: &mut Context<Self>) {
+        let Some(height) = self.description_drag.take() else {
+            return;
+        };
+        panes::set_size(Pane::MrDescription, height, cx);
+        cx.notify();
     }
 
     fn render_conversation(&self, number: u64, cx: &Context<Self>) -> AnyElement {
@@ -774,26 +831,47 @@ impl MergeRequestsView {
                     comment.body.clone(),
                 ))
         });
-        v_flex()
-            .id("mr-conversation")
-            .flex_none()
-            .max_h(px(CONVERSATION_HEIGHT))
-            .overflow_y_scroll()
-            .p_3()
-            .gap_3()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .text_sm()
+        section("Conversation", cx)
             .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Conversation"),
+                v_flex()
+                    .id("mr-conversation")
+                    .max_h(px(CONVERSATION_HEIGHT))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pt_1()
+                    .pb_3()
+                    .gap_3()
+                    .text_sm()
+                    .children(comments)
+                    .child(self.conversation_box.clone()),
             )
-            .children(comments)
-            .child(self.conversation_box.clone())
             .into_any_element()
     }
+}
+
+#[derive(Clone)]
+struct ResizeDescription;
+
+impl Render for ResizeDescription {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+fn section(title: &'static str, cx: &App) -> Div {
+    v_flex()
+        .flex_none()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .px_3()
+                .pt_2()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().muted_foreground)
+                .child(title),
+        )
 }
 
 impl EventEmitter<MrEvent> for MergeRequestsView {}
@@ -828,6 +906,7 @@ impl Render for MergeRequestsView {
                     .loading(self.loading)
                     .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             );
+        let list_range = Pane::MrList.size_range();
         v_flex()
             .track_focus(&self.focus_handle)
             .size_full()
@@ -836,25 +915,25 @@ impl Render for MergeRequestsView {
                 this.child(error_banner(error, cx))
             })
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        v_flex()
-                            .flex_none()
-                            .w(px(LIST_WIDTH))
-                            .h_full()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .child(self.render_list(cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.render_detail(cx)),
-                    ),
+                div().flex_1().min_h_0().child(
+                    h_resizable("mr-layout")
+                        .on_resize(|state, _, cx| {
+                            if let Some(size) = panes::group_size(state.read(cx).sizes(), 0) {
+                                panes::set_size(Pane::MrList, px(size), cx);
+                            }
+                        })
+                        .child(
+                            resizable_panel()
+                                .size(panes::size(Pane::MrList, cx))
+                                .size_range(px(list_range.start)..px(list_range.end))
+                                .fixed()
+                                .child(v_flex().size_full().child(self.render_list(cx))),
+                        )
+                        .child(
+                            resizable_panel()
+                                .child(div().size_full().child(self.render_detail(cx))),
+                        ),
+                ),
             )
     }
 }

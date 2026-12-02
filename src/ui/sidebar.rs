@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, Window, div, px,
+    Styled as _, Window, div,
 };
 
 use crate::agents::hub::{AgentHub, TaskAgentStatus};
@@ -55,7 +55,8 @@ pub fn render_sidebar(
 
     Sidebar::new("sidebar")
         .collapsible(false)
-        .w(px(260.))
+        .w_full()
+        .border_r_0()
         .header(header(view, cx))
         .child(WorkspaceBlock {
             menu: top,

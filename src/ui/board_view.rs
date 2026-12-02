@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, h_flex, h_resizable, resizable_panel, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -15,10 +17,10 @@ use crate::paths;
 use crate::provider::{self, Board, Issue, IssueDetail, Label, cache, fill_label_colors};
 use crate::theme::black_or_white_on;
 use crate::ui::comment_box::{CommentBox, CommentBoxEvent};
+use crate::ui::panes::{self, Pane};
 use crate::ui::{error_banner, muted, show_error};
 
 const BOARD_KEY: &str = "board";
-const PANEL_WIDTH: f32 = 420.;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoardEvent {
@@ -371,11 +373,7 @@ impl BoardView {
             Some(detail) => render_discussion(detail, cx),
         };
         v_flex()
-            .flex_none()
-            .w(px(PANEL_WIDTH))
-            .h_full()
-            .border_l_1()
-            .border_color(cx.theme().border)
+            .size_full()
             .child(header)
             .child(
                 v_flex()
@@ -532,6 +530,7 @@ impl Render for BoardView {
         let panel = self
             .selected_issue()
             .map(|issue| self.render_panel(issue, cx));
+        let range = Pane::BoardPanel.size_range();
         v_flex()
             .track_focus(&self.focus_handle)
             .size_full()
@@ -540,19 +539,26 @@ impl Render for BoardView {
                 this.child(error_banner(error, cx))
             })
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p_2()
-                            .gap_2()
-                            .children(columns),
-                    )
-                    .children(panel),
+                div().flex_1().min_h_0().child(
+                    h_resizable("board-layout")
+                        .on_resize(|state, _, cx| {
+                            if let Some(size) = panes::group_size(state.read(cx).sizes(), 1) {
+                                panes::set_size(Pane::BoardPanel, px(size), cx);
+                            }
+                        })
+                        .child(
+                            resizable_panel()
+                                .child(h_flex().size_full().p_2().gap_2().children(columns)),
+                        )
+                        .child(
+                            resizable_panel()
+                                .visible(panel.is_some())
+                                .size(panes::size(Pane::BoardPanel, cx))
+                                .size_range(px(range.start)..px(range.end))
+                                .fixed()
+                                .children(panel),
+                        ),
+                ),
             )
     }
 }
