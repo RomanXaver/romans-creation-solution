@@ -5,14 +5,16 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    px,
 };
 
 use crate::paths;
 use crate::provider::{self, Board, Issue, IssueDetail, Label, cache, fill_label_colors};
 use crate::theme::black_or_white_on;
+use crate::ui::comment_box::{CommentBox, CommentBoxEvent};
 use crate::ui::{error_banner, muted, show_error};
 
 const BOARD_KEY: &str = "board";
@@ -33,10 +35,13 @@ pub struct BoardView {
     error: Option<SharedString>,
     selected: Option<u64>,
     detail: Option<IssueDetail>,
+    comment_box: Entity<CommentBox>,
     focus_handle: FocusHandle,
     _cache_task: Task<()>,
     refresh_task: Task<()>,
     detail_task: Task<()>,
+    comment_task: Task<()>,
+    _comment_subscription: Subscription,
 }
 
 impl BoardView {
@@ -58,6 +63,13 @@ impl BoardView {
                 cx.notify();
             });
         });
+        let comment_box =
+            cx.new(|cx| CommentBox::new("Add a comment (Markdown, Cmd+Enter to post)", window, cx));
+        let comment_subscription =
+            cx.subscribe_in(&comment_box, window, |this, _, event, window, cx| {
+                let CommentBoxEvent::Submit(body) = event;
+                this.post_comment(body.clone(), window, cx);
+            });
         let mut view = Self {
             repo_path,
             repo,
@@ -67,10 +79,13 @@ impl BoardView {
             error: None,
             selected: None,
             detail: None,
+            comment_box,
             focus_handle: cx.focus_handle(),
             _cache_task: cache_task,
             refresh_task: Task::ready(()),
             detail_task: Task::ready(()),
+            comment_task: Task::ready(()),
+            _comment_subscription: comment_subscription,
         };
         view.refresh(window, cx);
         view
@@ -121,9 +136,17 @@ impl BoardView {
     }
 
     fn open_issue(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected != Some(id) {
+            self.comment_box
+                .update(cx, |comment_box, cx| comment_box.clear(window, cx));
+        }
         self.selected = Some(id);
         self.detail = None;
         cx.notify();
+        self.load_detail(id, window, cx);
+    }
+
+    fn load_detail(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let repo = self.repo_path.clone();
         let load = cx.background_spawn(async move { provider::for_repo(&repo)?.issue(id) });
         self.detail_task = cx.spawn_in(window, async move |this, cx| {
@@ -145,6 +168,41 @@ impl BoardView {
                     Err(err) => show_error(
                         &mut this.error,
                         format!("Could not load issue #{id}: {err:#}"),
+                        window,
+                        cx,
+                    ),
+                }
+            });
+        });
+    }
+
+    fn post_comment(&mut self, body: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        self.comment_box
+            .update(cx, |comment_box, cx| comment_box.set_posting(true, cx));
+        let repo = self.repo_path.clone();
+        let post =
+            cx.background_spawn(
+                async move { provider::for_repo(&repo)?.comment_on_issue(id, &body) },
+            );
+        self.comment_task = cx.spawn_in(window, async move |this, cx| {
+            let result = post.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.comment_box
+                    .update(cx, |comment_box, cx| comment_box.set_posting(false, cx));
+                match result {
+                    Ok(()) => {
+                        if this.selected == Some(id) {
+                            this.comment_box
+                                .update(cx, |comment_box, cx| comment_box.clear(window, cx));
+                            this.load_detail(id, window, cx);
+                        }
+                    }
+                    Err(err) => show_error(
+                        &mut this.error,
+                        format!("Could not comment on issue #{id}: {err:#}"),
                         window,
                         cx,
                     ),
@@ -329,7 +387,8 @@ impl BoardView {
                     .overflow_y_scroll()
                     .text_sm()
                     .child(description)
-                    .child(extra),
+                    .child(extra)
+                    .child(self.comment_box.clone()),
             )
             .into_any_element()
     }

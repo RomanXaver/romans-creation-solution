@@ -558,16 +558,25 @@ pub fn draft_notes(refs: &DiffRefs, body: &str, comments: &[DraftComment]) -> Ve
     general.into_iter().chain(positioned).collect()
 }
 
-pub fn issue_note_args(_id: u64) -> Vec<String> {
-    todo!()
+pub fn issue_note_args(id: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--method",
+        "POST",
+        &format!("{PROJECT}/issues/{id}/notes"),
+        "-H",
+        JSON_HEADER,
+        "--input",
+        "-",
+    ])
 }
 
 pub fn merge_request_note_args(_number: u64) -> Vec<String> {
     todo!()
 }
 
-pub fn note_input(_body: &str) -> Value {
-    todo!()
+pub fn note_input(body: &str) -> Value {
+    json!({ "body": body })
 }
 
 pub fn parse_conversation(_json: &str) -> Result<Vec<Comment>> {
@@ -861,8 +870,11 @@ impl Provider for GitLab {
         todo!()
     }
 
-    fn comment_on_issue(&self, _id: u64, _body: &str) -> Result<()> {
-        todo!()
+    fn comment_on_issue(&self, id: u64, body: &str) -> Result<()> {
+        let args = issue_note_args(id);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let input = note_input(body).to_string();
+        cli::run_with_input("glab", &args, &self.repo, Some(&input)).map(drop)
     }
 }
 

@@ -679,12 +679,19 @@ pub fn review_body(verdict: ReviewVerdict, body: &str, comments: &[DraftComment]
     json!({ "event": event, "body": body, "comments": comments })
 }
 
-pub fn issue_comment_args(_owner_repo: &str, _number: u64) -> Vec<String> {
-    todo!()
+pub fn issue_comment_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{owner_repo}/issues/{number}/comments"),
+        "--input",
+        "-",
+    ])
 }
 
-pub fn comment_input(_body: &str) -> Value {
-    todo!()
+pub fn comment_input(body: &str) -> Value {
+    json!({ "body": body })
 }
 
 pub fn conversation_args(_owner_repo: &str, _number: u64) -> Vec<String> {
@@ -867,8 +874,13 @@ impl Provider for GitHub {
         todo!()
     }
 
-    fn comment_on_issue(&self, _id: u64, _body: &str) -> Result<()> {
-        todo!()
+    fn comment_on_issue(&self, id: u64, body: &str) -> Result<()> {
+        let args = issue_comment_args(&self.owner_repo()?, id);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let input = comment_input(body).to_string();
+        cli::run_with_input("gh", &args, &self.repo, Some(&input))
+            .map_err(with_scope_hint)
+            .map(drop)
     }
 }
 
