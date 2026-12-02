@@ -10,11 +10,9 @@ use crate::prompt::untrusted;
 use crate::stages::findings::file_patch;
 use crate::worktree::slugify;
 
-use self::azure::Azure;
 use self::github::GitHub;
 use self::gitlab::GitLab;
 
-pub mod azure;
 pub mod cache;
 pub mod cli;
 pub mod github;
@@ -24,7 +22,6 @@ pub mod gitlab;
 pub enum ProviderKind {
     GitHub,
     GitLab,
-    Azure,
 }
 
 pub(crate) const OPEN_COLUMN: &str = "Open";
@@ -210,6 +207,11 @@ pub trait Provider: Send + Sync {
         comments: &[DraftComment],
     ) -> Result<ReviewOutcome>;
     fn head_ref(&self, number: u64) -> String;
+    fn conversation(&self, number: u64) -> Result<Vec<Comment>>;
+    fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()>;
+    fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()>;
+    fn reply_to_thread(&self, number: u64, thread_id: &str, body: &str) -> Result<()>;
+    fn comment_on_issue(&self, id: u64, body: &str) -> Result<()>;
 }
 
 pub(crate) const RECENT_DAYS: u64 = 14;
@@ -254,9 +256,6 @@ pub fn detect(remote_url: &str) -> ProviderKind {
     if host.contains("github") {
         return ProviderKind::GitHub;
     }
-    if host.ends_with("dev.azure.com") || host.ends_with("visualstudio.com") {
-        return ProviderKind::Azure;
-    }
     ProviderKind::GitLab
 }
 
@@ -265,7 +264,6 @@ pub fn for_repo(repo: &Path) -> Result<Box<dyn Provider>> {
     Ok(match detect(&origin(repo)?) {
         ProviderKind::GitHub => Box::new(GitHub::new(repo_path)),
         ProviderKind::GitLab => Box::new(GitLab::new(repo_path)),
-        ProviderKind::Azure => Box::new(Azure::new(repo_path)),
     })
 }
 
@@ -631,18 +629,10 @@ mod tests {
     }
 
     #[test]
-    fn dev_azure_and_visualstudio_hosts_are_azure() {
+    fn an_azure_remote_is_treated_like_any_other_host() {
         assert_eq!(
             detect("https://acme@dev.azure.com/acme/Shop/_git/shop"),
-            ProviderKind::Azure
-        );
-        assert_eq!(
-            detect("git@ssh.dev.azure.com:v3/acme/Shop/shop"),
-            ProviderKind::Azure
-        );
-        assert_eq!(
-            detect("https://acme.visualstudio.com/Shop/_git/shop"),
-            ProviderKind::Azure
+            ProviderKind::GitLab
         );
     }
 

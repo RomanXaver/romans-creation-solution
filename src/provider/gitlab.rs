@@ -816,6 +816,26 @@ impl Provider for GitLab {
     fn head_ref(&self, number: u64) -> String {
         format!("merge-requests/{number}/head")
     }
+
+    fn conversation(&self, _number: u64) -> Result<Vec<Comment>> {
+        todo!()
+    }
+
+    fn comment_on_merge_request(&self, _number: u64, _body: &str) -> Result<()> {
+        todo!()
+    }
+
+    fn comment_on_line(&self, _number: u64, _comment: &DraftComment) -> Result<()> {
+        todo!()
+    }
+
+    fn reply_to_thread(&self, _number: u64, _thread_id: &str, _body: &str) -> Result<()> {
+        todo!()
+    }
+
+    fn comment_on_issue(&self, _id: u64, _body: &str) -> Result<()> {
+        todo!()
+    }
 }
 
 #[cfg(test)]

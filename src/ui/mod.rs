@@ -8,12 +8,14 @@ use gpui_kit::{
 pub mod agent_view;
 pub mod app_view;
 pub mod board_view;
+pub mod comment_box;
 pub mod dialogs;
 pub mod diff_pane;
 pub mod editor_view;
 pub mod git_view;
 pub mod inbox_view;
 pub mod mr_view;
+pub mod panes;
 pub mod settings_view;
 pub mod sidebar;
 pub mod stage_panel;

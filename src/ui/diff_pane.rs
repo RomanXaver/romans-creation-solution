@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::component::diff::{
@@ -7,9 +8,9 @@ use gpui_kit::component::diff::{
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div,
+    AnyElement, AnyView, App, AppContext as _, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Window, div,
 };
 
 use crate::git::patch::{HunkLine, file_sections, parse_patch};
@@ -34,6 +35,8 @@ pub struct DiffPane {
     state: Entity<DiffState>,
     error: Option<SharedString>,
     notes: Rc<Vec<DiffNote>>,
+    note_footers: HashMap<SharedString, AnyView>,
+    draft_box: Option<(DiffLinePosition, AnyView)>,
     changes: Vec<DiffLineRange>,
     last_clicked: Option<DiffLinePosition>,
     _subscription: Subscription,
@@ -54,6 +57,8 @@ impl DiffPane {
             state,
             error: None,
             notes: Rc::default(),
+            note_footers: HashMap::new(),
+            draft_box: None,
             changes: Vec::new(),
             last_clicked: None,
             _subscription: subscription,
@@ -105,6 +110,24 @@ impl DiffPane {
 
     pub fn set_notes(&mut self, notes: Vec<DiffNote>, cx: &mut Context<Self>) {
         self.notes = Rc::new(notes);
+        cx.notify();
+    }
+
+    pub fn set_note_footers(
+        &mut self,
+        footers: HashMap<SharedString, AnyView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_footers = footers;
+        cx.notify();
+    }
+
+    pub fn set_draft_box(
+        &mut self,
+        draft: Option<(DiffLinePosition, AnyView)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_box = draft;
         cx.notify();
     }
 
