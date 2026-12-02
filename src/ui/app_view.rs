@@ -66,6 +66,7 @@ pub struct AppView {
     gits: HashMap<TaskId, Entity<GitView>>,
     editors: HashMap<TaskId, Entity<EditorView>>,
     terminals: HashMap<TaskId, Entity<TerminalPanel>>,
+    home_terminal: Option<Entity<TerminalPanel>>,
     boards: HashMap<WorkspaceId, Entity<BoardView>>,
     merge_requests: HashMap<WorkspaceId, Entity<MergeRequestsView>>,
     settings: Option<Entity<SettingsView>>,
@@ -172,6 +173,7 @@ impl AppView {
                 this.editors.clear();
                 this.gits.clear();
                 this.terminals.clear();
+                this.home_terminal = None;
                 cx.background_executor().timer(QUIT_GRACE)
             }),
         ];
@@ -215,6 +217,7 @@ impl AppView {
             gits: HashMap::new(),
             editors: HashMap::new(),
             terminals: HashMap::new(),
+            home_terminal: None,
             boards: HashMap::new(),
             merge_requests: HashMap::new(),
             settings: None,
@@ -261,6 +264,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<FocusHandle> {
         match self.state.selection.clone()? {
+            Selection::Terminal => return Some(self.home_terminal(window, cx).focus_handle(cx)),
             Selection::Settings => return Some(self.settings(window, cx).focus_handle(cx)),
             Selection::Board(workspace) => {
                 return Some(self.board(workspace, window, cx)?.focus_handle(cx));
@@ -382,6 +386,18 @@ impl AppView {
         self.inbox = Some(inbox.clone());
         self.refresh_inbox(cx);
         inbox
+    }
+
+    fn home_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPanel> {
+        self.home_terminal
+            .get_or_insert_with(|| {
+                cx.new(|cx| TerminalPanel::new(paths::home_dir(), HashMap::new(), window, cx))
+            })
+            .clone()
     }
 
     fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<SettingsView> {
@@ -975,6 +991,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         match self.state.selection.clone() {
+            Some(Selection::Terminal) => self.home_terminal(window, cx).into_any_element(),
             Some(Selection::NeedsYou) => self.inbox(window, cx).into_any_element(),
             Some(Selection::Board(workspace)) => self.board(workspace, window, cx).map_or_else(
                 || task_view::placeholder("", cx),
