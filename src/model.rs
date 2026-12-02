@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,8 @@ pub struct AppState {
     pub window: Option<WindowGeometry>,
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub pane_sizes: BTreeMap<String, f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -170,6 +173,7 @@ mod tests {
                 height: 800.0,
             }),
             theme: Some("Dune".to_string()),
+            pane_sizes: BTreeMap::from([("sidebar".to_string(), 300.0)]),
         };
 
         let json = serde_json::to_string(&state).unwrap();
@@ -208,5 +212,14 @@ mod tests {
         let state: AppState = serde_json::from_str(json).unwrap();
 
         assert_eq!(state.theme, None);
+    }
+
+    #[test]
+    fn state_without_pane_sizes_loads_with_none_saved() {
+        let json = r#"{"version":1,"workspaces":[],"selection":null,"window":null}"#;
+
+        let state: AppState = serde_json::from_str(json).unwrap();
+
+        assert!(state.pane_sizes.is_empty());
     }
 }

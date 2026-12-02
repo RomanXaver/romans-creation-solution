@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::component::diff::{
@@ -7,9 +8,9 @@ use gpui_kit::component::diff::{
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div,
+    AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Window, div,
 };
 
 use crate::git::patch::{HunkLine, file_sections, parse_patch};
@@ -21,6 +22,8 @@ pub enum DiffPaneEvent {
     SelectionChanged(Option<DiffLineRange>),
     LineClicked(DiffLinePosition),
 }
+
+const DRAFT_ANNOTATION: &str = "draft-comment";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffNote {
@@ -34,6 +37,8 @@ pub struct DiffPane {
     state: Entity<DiffState>,
     error: Option<SharedString>,
     notes: Rc<Vec<DiffNote>>,
+    note_footers: HashMap<SharedString, AnyView>,
+    draft_box: Option<(DiffLinePosition, AnyView)>,
     changes: Vec<DiffLineRange>,
     last_clicked: Option<DiffLinePosition>,
     _subscription: Subscription,
@@ -54,6 +59,8 @@ impl DiffPane {
             state,
             error: None,
             notes: Rc::default(),
+            note_footers: HashMap::new(),
+            draft_box: None,
             changes: Vec::new(),
             last_clicked: None,
             _subscription: subscription,
@@ -108,21 +115,50 @@ impl DiffPane {
         cx.notify();
     }
 
+    pub fn set_note_footers(
+        &mut self,
+        footers: HashMap<SharedString, AnyView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_footers = footers;
+        cx.notify();
+    }
+
+    pub fn set_draft_box(
+        &mut self,
+        draft: Option<(DiffLinePosition, AnyView)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_box = draft;
+        cx.notify();
+    }
+
     fn render_diff(&self, cx: &mut Context<Self>) -> AnyElement {
         let pane = cx.entity().downgrade();
         let notes = self.notes.clone();
+        let footers = self.note_footers.clone();
+        let draft = self.draft_box.as_ref().map(|(_, view)| view.clone());
+        let annotations = self
+            .notes
+            .iter()
+            .map(|note| DiffAnnotation::line(note.id.clone(), note.position.clone()))
+            .chain(
+                self.draft_box
+                    .iter()
+                    .map(|(position, _)| DiffAnnotation::line(DRAFT_ANNOTATION, position.clone())),
+            );
         themed_diff(&self.state, &self.changes, cx)
             .hover_highlight(DiffHoverHighlight::Line)
-            .annotations(
-                self.notes
-                    .iter()
-                    .map(|note| DiffAnnotation::line(note.id.clone(), note.position.clone())),
-            )
+            .annotations(annotations)
             .render_annotation(move |annotation, _, cx| {
+                if *annotation.id() == ElementId::from(DRAFT_ANNOTATION) {
+                    return render_draft(draft.clone(), cx);
+                }
                 let note = notes
                     .iter()
                     .find(|note| ElementId::from(note.id.clone()) == *annotation.id());
-                render_note(note, cx)
+                let footer = note.and_then(|note| footers.get(&note.id)).cloned();
+                render_note(note, footer, cx)
             })
             .on_line_click(move |position, _, _, cx| {
                 let _ = pane.update(cx, |pane, cx| {
@@ -148,10 +184,7 @@ pub fn themed_diff(state: &Entity<DiffState>, changes: &[DiffLineRange], cx: &Ap
         .decorations(decorations)
 }
 
-fn render_note(note: Option<&DiffNote>, cx: &App) -> AnyElement {
-    let Some(note) = note else {
-        return div().into_any_element();
-    };
+fn annotation_card(cx: &App) -> Div {
     v_flex()
         .m_2()
         .p_2()
@@ -160,6 +193,13 @@ fn render_note(note: Option<&DiffNote>, cx: &App) -> AnyElement {
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)
+}
+
+fn render_note(note: Option<&DiffNote>, footer: Option<AnyView>, cx: &App) -> AnyElement {
+    let Some(note) = note else {
+        return div().into_any_element();
+    };
+    annotation_card(cx)
         .child(
             div()
                 .text_sm()
@@ -167,7 +207,15 @@ fn render_note(note: Option<&DiffNote>, cx: &App) -> AnyElement {
                 .child(note.title.clone()),
         )
         .child(div().text_sm().child(note.body.clone()))
+        .children(footer)
         .into_any_element()
+}
+
+fn render_draft(draft: Option<AnyView>, cx: &App) -> AnyElement {
+    let Some(draft) = draft else {
+        return div().into_any_element();
+    };
+    annotation_card(cx).child(draft).into_any_element()
 }
 
 impl Focusable for DiffPane {

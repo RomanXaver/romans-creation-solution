@@ -10,7 +10,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex,
+    h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -21,14 +22,13 @@ use gpui_kit::{
 };
 
 use crate::dotagents::{MemoryHit, Skill, list_skills, read_rules, search_memory, write_rules};
+use crate::ui::panes::{self, Pane};
 use crate::ui::{muted, notify_error, task_view};
 use crate::update::load_install;
 use crate::{paths, theme};
 use harnesses::{Harnesses, load_harnesses};
 
 const SECTION_WIDTH: f32 = 480.;
-const NAV_WIDTH: f32 = 200.;
-const LIST_WIDTH: f32 = 340.;
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -270,13 +270,9 @@ impl SettingsView {
                 }))
         });
         v_flex()
-            .flex_none()
-            .w(px(NAV_WIDTH))
-            .h_full()
+            .size_full()
             .p_2()
             .gap_1()
-            .border_r_1()
-            .border_color(cx.theme().border)
             .children(items)
             .child(div().flex_1())
             .child(
@@ -381,6 +377,8 @@ impl SettingsView {
             ListItem::new(("skill", ix))
                 .px_3()
                 .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
                 .selected(selected)
                 .child(
                     v_flex()
@@ -423,6 +421,8 @@ impl SettingsView {
             ListItem::new(("memory-hit", ix))
                 .px_3()
                 .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
                 .selected(selected)
                 .child(
                     v_flex()
@@ -471,18 +471,10 @@ fn reopen(open: Option<OpenFile>) -> Option<OpenFile> {
 }
 
 fn list_and_detail(list: AnyElement, detail: AnyElement, cx: &App) -> AnyElement {
-    h_flex()
-        .size_full()
-        .child(
-            div()
-                .flex_none()
-                .w(px(LIST_WIDTH))
-                .h_full()
-                .border_r_1()
-                .border_color(cx.theme().border)
-                .child(list),
-        )
-        .child(div().flex_1().min_w_0().h_full().p_4().child(detail))
+    h_resizable("settings-list-layout")
+        .on_resize(panes::save_on_resize(Pane::SettingsList, 0))
+        .child(panes::saved_panel(Pane::SettingsList, cx).child(div().size_full().child(list)))
+        .child(resizable_panel().child(div().size_full().p_4().child(detail)))
         .into_any_element()
 }
 
@@ -536,18 +528,19 @@ impl Render for SettingsView {
             self.section,
             Section::Appearance | Section::Rules | Section::Harnesses
         );
-        h_flex()
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .child(self.render_nav(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .when(padded, |this| this.p_6())
-                    .child(content),
-            )
+        div().track_focus(&self.focus_handle).size_full().child(
+            h_resizable("settings-layout")
+                .on_resize(panes::save_on_resize(Pane::SettingsNav, 0))
+                .child(panes::saved_panel(Pane::SettingsNav, cx).child(self.render_nav(cx)))
+                .child(
+                    resizable_panel().child(
+                        div()
+                            .size_full()
+                            .when(padded, |this| this.p_6())
+                            .child(content),
+                    ),
+                ),
+        )
     }
 }
 

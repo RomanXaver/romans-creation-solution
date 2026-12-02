@@ -80,7 +80,8 @@ impl InboxView {
             .px_4()
             .py_2()
             .gap_3()
-            .rounded(cx.theme().radius)
+            .border_b_1()
+            .border_color(cx.theme().border)
             .cursor_pointer()
             .when(selected, |this| this.bg(cx.theme().accent))
             .hover(|this| this.bg(cx.theme().accent))
@@ -145,8 +146,6 @@ impl Render for InboxView {
             v_flex()
                 .id("inbox-items")
                 .size_full()
-                .p_2()
-                .gap_1()
                 .overflow_y_scroll()
                 .children(
                     self.items

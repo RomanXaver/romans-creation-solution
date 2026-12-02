@@ -536,39 +536,89 @@ pub fn general_note(verdict: ReviewVerdict, body: &str) -> String {
 
 pub fn draft_notes(refs: &DiffRefs, body: &str, comments: &[DraftComment]) -> Vec<Value> {
     let general = (!body.trim().is_empty()).then(|| json!({ "note": body }));
-    let positioned = comments.iter().map(|comment| {
-        let line_key = match comment.side {
-            DiffSide::Old => "old_line",
-            DiffSide::New => "new_line",
-        };
-        let mut position = json!({
-            "position_type": "text",
-            "base_sha": refs.base_sha,
-            "start_sha": refs.start_sha,
-            "head_sha": refs.head_sha,
-            "old_path": comment.path,
-            "new_path": comment.path,
-        });
-        position[line_key] = json!(comment.line);
-        if let Some(old_line) = comment.old_line {
-            position["old_line"] = json!(old_line);
-        }
-        json!({ "note": comment.body, "position": position })
-    });
+    let positioned = comments
+        .iter()
+        .map(|comment| json!({ "note": comment.body, "position": text_position(refs, comment) }));
     general.into_iter().chain(positioned).collect()
 }
 
-pub fn draft_note_args(number: u64) -> Vec<String> {
+fn text_position(refs: &DiffRefs, comment: &DraftComment) -> Value {
+    let line_key = match comment.side {
+        DiffSide::Old => "old_line",
+        DiffSide::New => "new_line",
+    };
+    let mut position = json!({
+        "position_type": "text",
+        "base_sha": refs.base_sha,
+        "start_sha": refs.start_sha,
+        "head_sha": refs.head_sha,
+        "old_path": comment.path,
+        "new_path": comment.path,
+    });
+    position[line_key] = json!(comment.line);
+    if let Some(old_line) = comment.old_line {
+        position["old_line"] = json!(old_line);
+    }
+    position
+}
+
+fn json_post_args(endpoint: &str) -> Vec<String> {
     owned(&[
         "api",
         "--method",
         "POST",
-        &format!("{PROJECT}/merge_requests/{number}/draft_notes"),
+        endpoint,
         "-H",
         JSON_HEADER,
         "--input",
         "-",
     ])
+}
+
+pub fn issue_note_args(id: u64) -> Vec<String> {
+    json_post_args(&format!("{PROJECT}/issues/{id}/notes"))
+}
+
+pub fn merge_request_note_args(number: u64) -> Vec<String> {
+    json_post_args(&format!("{PROJECT}/merge_requests/{number}/notes"))
+}
+
+pub fn note_input(body: &str) -> Value {
+    json!({ "body": body })
+}
+
+pub fn parse_conversation(json: &str) -> Result<Vec<Comment>> {
+    let discussions: Vec<DiscussionJson> = read(json)?;
+    Ok(discussions
+        .into_iter()
+        .filter(|discussion| {
+            discussion
+                .notes
+                .first()
+                .is_some_and(|first| first.position.is_none())
+        })
+        .flat_map(|discussion| discussion.notes)
+        .filter(|note| !note.system)
+        .map(to_comment)
+        .collect())
+}
+
+pub fn line_discussion_args(number: u64) -> Vec<String> {
+    json_post_args(&format!("{PROJECT}/merge_requests/{number}/discussions"))
+}
+
+pub fn line_discussion_input(refs: &DiffRefs, comment: &DraftComment) -> Value {
+    json!({ "body": comment.body, "position": text_position(refs, comment) })
+}
+
+pub fn discussion_note_args(number: u64, discussion_id: &str) -> Vec<String> {
+    json_post_args(&format!(
+        "{PROJECT}/merge_requests/{number}/discussions/{discussion_id}/notes"
+    ))
+}
+
+pub fn draft_note_args(number: u64) -> Vec<String> {
+    json_post_args(&format!("{PROJECT}/merge_requests/{number}/draft_notes"))
 }
 
 pub fn publish_args(number: u64) -> Vec<String> {
@@ -664,6 +714,21 @@ impl GitLab {
         self.glab(&owned(&["api", "--paginate", endpoint]))
     }
 
+    fn glab_with_input(&self, args: &[String], input: &Value) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        cli::run_with_input("glab", &args, &self.repo, Some(&input.to_string()))
+    }
+
+    fn diff_refs(&self, number: u64) -> Result<DiffRefs> {
+        parse_diff_refs(&self.get(&format!("{PROJECT}/merge_requests/{number}"))?)
+    }
+
+    fn discussions(&self, number: u64) -> Result<String> {
+        self.get(&format!(
+            "{PROJECT}/merge_requests/{number}/discussions?per_page=100"
+        ))
+    }
+
     fn board_lists(&self) -> Result<BoardLists> {
         board_lists_or_default(self.get(&format!("{PROJECT}/boards")))
     }
@@ -689,14 +754,7 @@ impl GitLab {
     }
 
     fn create_draft(&self, number: u64, note: &Value) -> Result<u64> {
-        let args = draft_note_args(number);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        parse_draft_id(&cli::run_with_input(
-            "glab",
-            &args,
-            &self.repo,
-            Some(&note.to_string()),
-        )?)
+        parse_draft_id(&self.glab_with_input(&draft_note_args(number), note)?)
     }
 
     fn delete_draft(&self, number: u64, draft: u64) {
@@ -779,9 +837,7 @@ impl Provider for GitLab {
     }
 
     fn threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
-        parse_threads(&self.get(&format!(
-            "{PROJECT}/merge_requests/{number}/discussions?per_page=100"
-        ))?)
+        parse_threads(&self.discussions(number)?)
     }
 
     fn submit_review(
@@ -791,7 +847,7 @@ impl Provider for GitLab {
         body: &str,
         comments: &[DraftComment],
     ) -> Result<ReviewOutcome> {
-        let refs = parse_diff_refs(&self.get(&format!("{PROJECT}/merge_requests/{number}"))?)?;
+        let refs = self.diff_refs(number)?;
         let notes = draft_notes(&refs, &general_note(verdict, body), comments);
         let created = post_drafts(
             &notes,
@@ -815,6 +871,34 @@ impl Provider for GitLab {
 
     fn head_ref(&self, number: u64) -> String {
         format!("merge-requests/{number}/head")
+    }
+
+    fn conversation(&self, number: u64) -> Result<Vec<Comment>> {
+        parse_conversation(&self.discussions(number)?)
+    }
+
+    fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()> {
+        self.glab_with_input(&merge_request_note_args(number), &note_input(body))
+            .map(drop)
+    }
+
+    fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()> {
+        let refs = self.diff_refs(number)?;
+        self.glab_with_input(
+            &line_discussion_args(number),
+            &line_discussion_input(&refs, comment),
+        )
+        .map(drop)
+    }
+
+    fn reply_to_thread(&self, number: u64, thread_id: &str, body: &str) -> Result<()> {
+        self.glab_with_input(&discussion_note_args(number, thread_id), &note_input(body))
+            .map(drop)
+    }
+
+    fn comment_on_issue(&self, id: u64, body: &str) -> Result<()> {
+        self.glab_with_input(&issue_note_args(id), &note_input(body))
+            .map(drop)
     }
 }
 
@@ -1426,5 +1510,140 @@ mod tests {
             GitLab::new(PathBuf::new()).head_ref(12),
             "merge-requests/12/head"
         );
+    }
+
+    const BODY: &str = "Looks good --body \"$(id)\"";
+
+    fn without_body(args: &[String]) -> bool {
+        !args.iter().any(|arg| arg.contains(BODY))
+    }
+
+    fn json_post(endpoint: &str) -> Vec<String> {
+        owned(&[
+            "api",
+            "--method",
+            "POST",
+            endpoint,
+            "-H",
+            "Content-Type: application/json",
+            "--input",
+            "-",
+        ])
+    }
+
+    #[test]
+    fn issue_comment_posts_a_note_with_the_body() {
+        let args = issue_note_args(7);
+        let input = note_input(BODY);
+
+        assert_eq!(args, json_post("projects/:id/issues/7/notes"));
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn conversation_lists_notes_of_discussions_without_a_position() {
+        let comments = parse_conversation(&fixture("mr_conversation.json")).unwrap();
+
+        let summary: Vec<_> = comments
+            .iter()
+            .map(|comment| (comment.author.as_str(), comment.body.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("user10", "Can you add a screenshot?"),
+                ("user9", "Should this wait for the release?"),
+                ("user10", "No, it can go in now."),
+            ]
+        );
+        assert_eq!(comments[0].created_at, "2026-08-10T15:17:37.655+02:00");
+    }
+
+    #[test]
+    fn merge_request_comment_posts_the_body_as_input() {
+        let args = merge_request_note_args(5);
+        let input = note_input(BODY);
+
+        assert_eq!(args, json_post("projects/:id/merge_requests/5/notes"));
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn line_comment_posts_one_positioned_discussion() {
+        let comment = DraftComment {
+            path: "src/a.rs".to_string(),
+            line: 6,
+            old_line: Some(5),
+            side: DiffSide::New,
+            body: BODY.to_string(),
+        };
+
+        let args = line_discussion_args(5);
+        let input = line_discussion_input(&refs(), &comment);
+
+        assert_eq!(args, json_post("projects/:id/merge_requests/5/discussions"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("draft_notes") || arg.contains("bulk_publish"))
+        );
+        assert_eq!(
+            input,
+            json!({"body": BODY, "position": {
+                "position_type": "text", "base_sha": "b", "start_sha": "s", "head_sha": "h",
+                "old_path": "src/a.rs", "new_path": "src/a.rs", "new_line": 6, "old_line": 5}})
+        );
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn thread_reply_posts_to_the_thread() {
+        let discussion = "2222222222222222222222222222222222222222";
+
+        let args = discussion_note_args(5, discussion);
+        let input = note_input(BODY);
+
+        assert_eq!(
+            args,
+            json_post(&format!(
+                "projects/:id/merge_requests/5/discussions/{discussion}/notes"
+            ))
+        );
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn line_comment_on_the_old_side_sets_only_old_line() {
+        let comment = DraftComment {
+            path: "src/a.rs".to_string(),
+            line: 5,
+            old_line: None,
+            side: DiffSide::Old,
+            body: BODY.to_string(),
+        };
+
+        let input = line_discussion_input(&refs(), &comment);
+
+        assert_eq!(input["position"]["old_line"], json!(5));
+        assert!(input["position"].get("new_line").is_none());
+    }
+
+    #[test]
+    fn line_comment_on_an_added_line_sets_only_new_line() {
+        let comment = DraftComment {
+            path: "src/a.rs".to_string(),
+            line: 6,
+            old_line: None,
+            side: DiffSide::New,
+            body: BODY.to_string(),
+        };
+
+        let input = line_discussion_input(&refs(), &comment);
+
+        assert_eq!(input["position"]["new_line"], json!(6));
+        assert!(input["position"].get("old_line").is_none());
     }
 }

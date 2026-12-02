@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::component::button::Button;
@@ -6,23 +7,32 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, h_resizable, resizable_panel,
+    resize_handle, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, DragMoveEvent, ElementId, Empty,
+    Entity, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, px, relative,
 };
 
 use crate::paths;
-use crate::provider::{self, DiffSide, MergeRequest, Pipeline, ReviewThread, cache};
-use crate::ui::diff_pane::{DiffNote, DiffPane};
+use crate::provider::{
+    self, Comment, DiffSide, DraftComment, MergeRequest, Pipeline, Provider, ReviewThread, cache,
+};
+use crate::ui::comment_box::{self, COMMENT_PLACEHOLDER, CommentBox, CommentBoxEvent};
+use crate::ui::diff_pane::{DiffNote, DiffPane, DiffPaneEvent};
+use crate::ui::panes::{self, Pane};
 use crate::ui::{error_banner, show_error, task_view};
 
 const CACHE_KEY: &str = "merge-requests-open";
 const LIST_TITLE: &str = "Open";
-const LIST_WIDTH: f32 = 400.;
-const DESCRIPTION_HEIGHT: f32 = 200.;
+const CONVERSATION_HEIGHT: f32 = 300.;
+const DETAIL_TOP_SHARE: f32 = 0.5;
+const REPLY_PLACEHOLDER: &str = "Reply (Markdown, Cmd+Enter to post)";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MrEvent {
@@ -48,12 +58,20 @@ pub struct MergeRequestsView {
     marking_ready: Option<u64>,
     error: Option<SharedString>,
     diff: Entity<DiffPane>,
+    conversation: Vec<Comment>,
+    conversation_box: Entity<CommentBox>,
+    line_box: Entity<CommentBox>,
+    line_draft: Option<DiffLinePosition>,
+    reply_boxes: HashMap<SharedString, (Entity<CommentBox>, Subscription)>,
     focus_handle: FocusHandle,
     _cache_task: Task<()>,
     refresh_task: Task<()>,
     detail_task: Task<()>,
     address_task: Task<()>,
     ready_task: Task<()>,
+    comments_task: Task<()>,
+    description_drag: Option<Pixels>,
+    _subscriptions: Vec<Subscription>,
 }
 
 fn pipeline_label(pipeline: Pipeline) -> Option<&'static str> {
@@ -121,6 +139,26 @@ fn thread_notes(threads: &[ReviewThread]) -> Vec<DiffNote> {
     threads.iter().filter_map(thread_note).collect()
 }
 
+fn load_comments(
+    provider: &dyn Provider,
+    number: u64,
+) -> anyhow::Result<(Vec<ReviewThread>, Vec<Comment>)> {
+    Ok((provider.threads(number)?, provider.conversation(number)?))
+}
+
+pub(crate) fn line_comment_draft(position: &DiffLinePosition, body: &str) -> DraftComment {
+    DraftComment {
+        path: position.path().to_string(),
+        line: position.line() as u32,
+        old_line: None,
+        side: match position.side() {
+            PaneSide::Original => DiffSide::Old,
+            PaneSide::Modified => DiffSide::New,
+        },
+        body: body.to_string(),
+    }
+}
+
 impl MergeRequestsView {
     pub fn new(
         repo_path: PathBuf,
@@ -141,6 +179,24 @@ impl MergeRequestsView {
                 cx.notify();
             });
         });
+        let diff = cx.new(DiffPane::new);
+        let conversation_box = cx.new(|cx| CommentBox::new(COMMENT_PLACEHOLDER, window, cx));
+        let line_box = cx.new(|cx| CommentBox::new(COMMENT_PLACEHOLDER, window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&diff, window, |this, _, event, window, cx| {
+                if let DiffPaneEvent::LineClicked(position) = event {
+                    this.toggle_line_draft(position.clone(), window, cx);
+                }
+            }),
+            cx.subscribe_in(&conversation_box, window, |this, _, event, window, cx| {
+                let CommentBoxEvent::Submit(body) = event;
+                this.post_conversation_comment(body.clone(), window, cx);
+            }),
+            cx.subscribe_in(&line_box, window, |this, _, event, window, cx| {
+                let CommentBoxEvent::Submit(body) = event;
+                this.post_line_comment(body.clone(), window, cx);
+            }),
+        ];
         let mut view = Self {
             repo_path,
             repo,
@@ -150,13 +206,21 @@ impl MergeRequestsView {
             fetched: false,
             marking_ready: None,
             error: None,
-            diff: cx.new(DiffPane::new),
+            diff,
+            conversation: Vec::new(),
+            conversation_box,
+            line_box,
+            line_draft: None,
+            reply_boxes: HashMap::new(),
             focus_handle: cx.focus_handle(),
             _cache_task: cache_task,
             refresh_task: Task::ready(()),
             detail_task: Task::ready(()),
             address_task: Task::ready(()),
             ready_task: Task::ready(()),
+            comments_task: Task::ready(()),
+            description_drag: None,
+            _subscriptions: subscriptions,
         };
         view.refresh(window, cx);
         view
@@ -221,23 +285,22 @@ impl MergeRequestsView {
             return;
         }
         self.selected = Some(number);
-        self.diff.update(cx, |diff, cx| {
-            diff.clear(cx);
-            diff.set_notes(Vec::new(), cx);
-        });
+        self.reset_comments(window, cx);
+        self.diff.update(cx, |diff, cx| diff.clear(cx));
         cx.notify();
         let repo = self.repo_path.clone();
         let load = cx.background_spawn(async move {
             let provider = provider::for_repo(&repo)?;
-            anyhow::Ok((provider.diff(number)?, provider.threads(number)?))
+            let patch = provider.diff(number)?;
+            anyhow::Ok((patch, load_comments(&*provider, number)?))
         });
         self.detail_task = cx.spawn_in(window, async move |this, cx| {
             let result = load.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((patch, threads)) => this.diff.update(cx, |diff, cx| {
-                    diff.set_patch(&patch, cx);
-                    diff.set_notes(thread_notes(&threads), cx);
-                }),
+                Ok((patch, (threads, conversation))) => {
+                    this.diff.update(cx, |diff, cx| diff.set_patch(&patch, cx));
+                    this.install_comments(&threads, conversation, window, cx);
+                }
                 Err(err) => {
                     this.selected = None;
                     show_error(
@@ -249,6 +312,190 @@ impl MergeRequestsView {
                 }
             });
         });
+    }
+
+    fn reset_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.conversation.clear();
+        self.line_draft = None;
+        self.reply_boxes.clear();
+        for comment_box in [&self.conversation_box, &self.line_box] {
+            comment_box.update(cx, |comment_box, cx| comment_box.clear(window, cx));
+        }
+        self.diff.update(cx, |diff, cx| {
+            diff.set_notes(Vec::new(), cx);
+            diff.set_note_footers(HashMap::new(), cx);
+            diff.set_draft_box(None, cx);
+        });
+    }
+
+    fn install_comments(
+        &mut self,
+        threads: &[ReviewThread],
+        conversation: Vec<Comment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.conversation = conversation;
+        let notes = thread_notes(threads);
+        let mut previous = std::mem::take(&mut self.reply_boxes);
+        for note in &notes {
+            let reply = previous
+                .remove(&note.id)
+                .unwrap_or_else(|| self.reply_box(note.id.clone(), window, cx));
+            self.reply_boxes.insert(note.id.clone(), reply);
+        }
+        let footers = self
+            .reply_boxes
+            .iter()
+            .map(|(id, (reply, _))| (id.clone(), AnyView::from(reply.clone())))
+            .collect();
+        self.diff.update(cx, |diff, cx| {
+            diff.set_notes(notes, cx);
+            diff.set_note_footers(footers, cx);
+        });
+        cx.notify();
+    }
+
+    fn reply_box(
+        &mut self,
+        thread_id: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<CommentBox>, Subscription) {
+        let reply = cx.new(|cx| CommentBox::new(REPLY_PLACEHOLDER, window, cx));
+        let subscription =
+            cx.subscribe_in(&reply, window, move |this, reply, event, window, cx| {
+                let CommentBoxEvent::Submit(body) = event;
+                let (thread_id, body) = (thread_id.to_string(), body.clone());
+                this.post_comment(
+                    reply.clone(),
+                    move |provider, number| provider.reply_to_thread(number, &thread_id, &body),
+                    window,
+                    cx,
+                );
+            });
+        (reply, subscription)
+    }
+
+    fn reload_comments(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = self.repo_path.clone();
+        let load =
+            cx.background_spawn(async move { load_comments(&*provider::for_repo(&repo)?, number) });
+        self.comments_task = cx.spawn_in(window, async move |this, cx| {
+            let result = load.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.selected != Some(number) {
+                    return;
+                }
+                match result {
+                    Ok((threads, conversation)) => {
+                        this.install_comments(&threads, conversation, window, cx)
+                    }
+                    Err(err) => show_error(
+                        &mut this.error,
+                        format!("Could not load the comments of #{number}: {err:#}"),
+                        window,
+                        cx,
+                    ),
+                }
+            });
+        });
+    }
+
+    fn toggle_line_draft(
+        &mut self,
+        position: DiffLinePosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.is_none() {
+            return;
+        }
+        self.line_draft = if self.line_draft.as_ref() == Some(&position) {
+            None
+        } else {
+            Some(position)
+        };
+        let view = AnyView::from(self.line_box.clone());
+        let draft = self.line_draft.clone().map(|position| (position, view));
+        self.diff
+            .update(cx, |diff, cx| diff.set_draft_box(draft, cx));
+        if self.line_draft.is_some() {
+            self.line_box
+                .update(cx, |line_box, cx| line_box.focus(window, cx));
+        }
+    }
+
+    fn post_conversation_comment(
+        &mut self,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.post_comment(
+            self.conversation_box.clone(),
+            move |provider, number| provider.comment_on_merge_request(number, &body),
+            window,
+            cx,
+        );
+    }
+
+    fn post_line_comment(&mut self, body: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(position) = self.line_draft.clone() else {
+            return;
+        };
+        self.post_comment(
+            self.line_box.clone(),
+            move |provider, number| {
+                let diff = provider.diff(number)?;
+                let mut drafts = [line_comment_draft(&position, &body)];
+                provider::fill_context_lines(&diff, &mut drafts);
+                provider.comment_on_line(number, &drafts[0])
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn post_comment(
+        &mut self,
+        comment_box: Entity<CommentBox>,
+        post: impl FnOnce(&dyn Provider, u64) -> anyhow::Result<()> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(number) = self.selected else {
+            return;
+        };
+        let repo = self.repo_path.clone();
+        let posted_box = comment_box.clone();
+        comment_box::post_comment(
+            comment_box,
+            move || post(&*provider::for_repo(&repo)?, number),
+            move |this: &mut Self, result, window, cx| match result {
+                Ok(()) => {
+                    if this.selected != Some(number) {
+                        return;
+                    }
+                    posted_box.update(cx, |comment_box, cx| comment_box.clear(window, cx));
+                    if posted_box == this.line_box {
+                        this.line_draft = None;
+                        this.diff
+                            .update(cx, |diff, cx| diff.set_draft_box(None, cx));
+                    }
+                    this.reload_comments(number, window, cx);
+                }
+                Err(err) => show_error(
+                    &mut this.error,
+                    format!("Could not post the comment on #{number}: {err:#}"),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        )
+        .detach();
     }
 
     fn address_comments(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -324,6 +571,8 @@ impl MergeRequestsView {
         ListItem::new((LIST_TITLE, ix))
             .px_3()
             .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
             .selected(self.selected == Some(number))
             .child(
                 v_flex()
@@ -466,12 +715,11 @@ impl MergeRequestsView {
         let Some(mr) = self.selected_mr() else {
             return task_view::placeholder("Select a merge request", cx);
         };
-        let header = v_flex()
-            .flex_none()
-            .p_3()
+        let details = v_flex()
+            .px_3()
+            .pt_1()
+            .pb_3()
             .gap_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
             .child(
                 h_flex()
                     .gap_2()
@@ -504,23 +752,142 @@ impl MergeRequestsView {
                         mr.source_branch,
                         mr.target_branch
                     )),
-            )
-            .when(!mr.body.trim().is_empty(), |this| {
-                this.child(
-                    div()
-                        .id("mr-description")
-                        .max_h(px(DESCRIPTION_HEIGHT))
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .child(TextView::markdown(("mr-body", mr.number), mr.body.clone())),
-                )
-            });
+            );
         v_flex()
             .size_full()
-            .child(header)
-            .child(div().flex_1().min_h_0().child(self.diff.clone()))
+            .child(
+                v_flex()
+                    .id("mr-detail-top")
+                    .flex_none()
+                    .max_h(relative(DETAIL_TOP_SHARE))
+                    .overflow_y_scroll()
+                    .child(section("Details", cx).border_t_0().child(details))
+                    .when(!mr.body.trim().is_empty(), |this| {
+                        this.child(
+                            section("Description", cx).child(self.render_description(mr, cx)),
+                        )
+                    })
+                    .child(self.render_conversation(mr.number, cx)),
+            )
+            .child(
+                section("Changes", cx)
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex_1().min_h_0().child(self.diff.clone())),
+            )
             .into_any_element()
     }
+
+    fn render_description(&self, mr: &MergeRequest, cx: &Context<Self>) -> AnyElement {
+        let height = self
+            .description_drag
+            .unwrap_or_else(|| panes::size(Pane::MrDescription, cx));
+        let description = div()
+            .id("mr-description")
+            .max_h(height)
+            .overflow_y_scroll()
+            .px_3()
+            .pt_1()
+            .pb_3()
+            .text_sm()
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ResizeDescription>, _, cx| {
+                    let range = Pane::MrDescription.size_range();
+                    let height = (event.event.position.y - event.bounds.top())
+                        .as_f32()
+                        .clamp(range.start, range.end);
+                    this.description_drag = Some(px(height));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.save_description_height(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.save_description_height(cx)),
+            )
+            .child(TextView::markdown(("mr-body", mr.number), mr.body.clone()));
+        let bottom_edge = div().relative().h_0().child(
+            resize_handle("mr-description-edge", Axis::Vertical).on_drag(
+                ResizeDescription,
+                |drag, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| drag.clone())
+                },
+            ),
+        );
+        v_flex()
+            .child(description)
+            .child(bottom_edge)
+            .into_any_element()
+    }
+
+    fn save_description_height(&mut self, cx: &mut Context<Self>) {
+        let Some(height) = self.description_drag.take() else {
+            return;
+        };
+        panes::set_size(Pane::MrDescription, height, cx);
+        cx.notify();
+    }
+
+    fn render_conversation(&self, number: u64, cx: &Context<Self>) -> AnyElement {
+        let comments = self.conversation.iter().enumerate().map(|(ix, comment)| {
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{} \u{b7} {}", comment.author, comment.created_at)),
+                )
+                .child(TextView::markdown(
+                    ElementId::NamedInteger(format!("mr-comment-{number}").into(), ix as u64),
+                    comment.body.clone(),
+                ))
+        });
+        section("Conversation", cx)
+            .child(
+                v_flex()
+                    .id("mr-conversation")
+                    .max_h(px(CONVERSATION_HEIGHT))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pt_1()
+                    .pb_3()
+                    .gap_3()
+                    .text_sm()
+                    .children(comments)
+                    .child(self.conversation_box.clone()),
+            )
+            .into_any_element()
+    }
+}
+
+#[derive(Clone)]
+struct ResizeDescription;
+
+impl Render for ResizeDescription {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+fn section(title: &'static str, cx: &App) -> Div {
+    v_flex()
+        .flex_none()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .px_3()
+                .pt_2()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().muted_foreground)
+                .child(title),
+        )
 }
 
 impl EventEmitter<MrEvent> for MergeRequestsView {}
@@ -563,25 +930,18 @@ impl Render for MergeRequestsView {
                 this.child(error_banner(error, cx))
             })
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        v_flex()
-                            .flex_none()
-                            .w(px(LIST_WIDTH))
-                            .h_full()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .child(self.render_list(cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.render_detail(cx)),
-                    ),
+                div().flex_1().min_h_0().child(
+                    h_resizable("mr-layout")
+                        .on_resize(panes::save_on_resize(Pane::MrList, 0))
+                        .child(
+                            panes::saved_panel(Pane::MrList, cx)
+                                .child(v_flex().size_full().child(self.render_list(cx))),
+                        )
+                        .child(
+                            resizable_panel()
+                                .child(div().size_full().child(self.render_detail(cx))),
+                        ),
+                ),
             )
     }
 }
@@ -589,7 +949,7 @@ impl Render for MergeRequestsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{Comment, MrState};
+    use crate::provider::{Comment, DraftComment, MrState};
 
     fn comment(author: &str, body: &str) -> Comment {
         Comment {
@@ -721,5 +1081,36 @@ mod tests {
         assert!(can_resolve_conflicts(&conflicted));
         assert!(!can_resolve_conflicts(&fork));
         assert!(!can_resolve_conflicts(&merge_request()));
+    }
+
+    #[test]
+    fn a_line_click_becomes_a_comment_draft_on_that_side_and_line() {
+        let old = DiffLinePosition::new("src/cart.rs", PaneSide::Original, 7);
+        let new = DiffLinePosition::new("src/cart.rs", PaneSide::Modified, 9);
+
+        let drafts = [
+            line_comment_draft(&old, "Why removed?"),
+            line_comment_draft(&new, "Rename this"),
+        ];
+
+        assert_eq!(
+            drafts,
+            [
+                DraftComment {
+                    path: "src/cart.rs".to_string(),
+                    line: 7,
+                    old_line: None,
+                    side: DiffSide::Old,
+                    body: "Why removed?".to_string(),
+                },
+                DraftComment {
+                    path: "src/cart.rs".to_string(),
+                    line: 9,
+                    old_line: None,
+                    side: DiffSide::New,
+                    body: "Rename this".to_string(),
+                },
+            ]
+        );
     }
 }

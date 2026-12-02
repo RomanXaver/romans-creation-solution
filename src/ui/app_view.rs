@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, TitleBar, WindowExt as _, h_resizable, resizable_panel, v_flex,
+};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
@@ -41,6 +43,7 @@ use crate::ui::editor_view::{EditorView, KeptEdits};
 use crate::ui::git_view::{GitEvent, GitView};
 use crate::ui::inbox_view::{InboxEvent, InboxView};
 use crate::ui::mr_view::{MergeRequestsView, MrEvent};
+use crate::ui::panes::{self, Pane, PaneSizes};
 use crate::ui::settings_view::{SettingsEvent, SettingsView};
 use crate::ui::stage_panel::{ChecksStatus, StageEvent, StagePanel};
 use crate::ui::status_bar::UpdateStatus;
@@ -142,6 +145,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.set_global(PaneSizes(state.pane_sizes.clone()));
         let hub = cx.new(AgentHub::new);
         hub.update(cx, |hub, cx| {
             for workspace in &state.workspaces {
@@ -163,6 +167,14 @@ impl AppView {
             }),
             cx.observe_window_bounds(window, |this, window, _| {
                 this.state.window = Some(window_geometry(window));
+                this.save();
+            }),
+            cx.observe_global::<PaneSizes>(|this, cx| {
+                let sizes = &cx.global::<PaneSizes>().0;
+                if this.state.pane_sizes == *sizes {
+                    return;
+                }
+                this.state.pane_sizes = sizes.clone();
                 this.save();
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -1195,11 +1207,12 @@ impl Render for AppView {
             .on_action(cx.listener(Self::on_show_terminal))
             .child(TitleBar::new().child(img(LOGO.clone()).size(px(LOGO_SIZE))))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(sidebar)
-                    .child(div().flex_1().min_w_0().h_full().child(content)),
+                div().flex_1().min_h_0().child(
+                    h_resizable("app-layout")
+                        .on_resize(panes::save_on_resize(Pane::Sidebar, 0))
+                        .child(panes::saved_panel(Pane::Sidebar, cx).child(sidebar))
+                        .child(resizable_panel().child(div().size_full().child(content))),
+                ),
             )
             .child(status_bar)
     }

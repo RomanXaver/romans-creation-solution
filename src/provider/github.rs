@@ -58,12 +58,16 @@ const THREADS_QUERY: &str = r#"query($owner: String!, $name: String!, $number: I
     reviewThreads(first: 100) { nodes { id isResolved path line originalLine diffSide
       comments(first: 100) { nodes { author { login } body createdAt } } } } } } }"#;
 
+const THREAD_REPLY_MUTATION: &str = r#"mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { comment { id } } }"#;
+
 const SCOPE_HINT: &str = "Run `gh auth refresh -s project` once so gh can read GitHub Projects.";
 const GHOST: &str = "ghost";
 const MERGED_LIMIT: u64 = 50;
 const BRANCH_SEARCH_LIMIT: u64 = 20;
 const OPEN_LIMIT: u64 = 100;
 const OPEN_FILTER: &str = "is:open";
+const CONVERSATION_PAGE_SIZE: u64 = 100;
 
 pub struct GitHub {
     pub repo: PathBuf,
@@ -151,6 +155,13 @@ struct IssuesRepository {
 #[serde(rename_all = "camelCase")]
 struct CommentNode {
     author: Option<Login>,
+    body: String,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+struct IssueCommentJson {
+    user: Option<Login>,
     body: String,
     created_at: String,
 }
@@ -668,15 +679,101 @@ pub fn review_body(verdict: ReviewVerdict, body: &str, comments: &[DraftComment]
             json!({
                 "path": comment.path,
                 "line": comment.line,
-                "side": match comment.side {
-                    DiffSide::Old => "LEFT",
-                    DiffSide::New => "RIGHT",
-                },
+                "side": review_side(comment.side),
                 "body": comment.body,
             })
         })
         .collect();
     json!({ "event": event, "body": body, "comments": comments })
+}
+
+pub fn issue_comment_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{owner_repo}/issues/{number}/comments"),
+        "--input",
+        "-",
+    ])
+}
+
+pub fn comment_input(body: &str) -> Value {
+    json!({ "body": body })
+}
+
+pub fn conversation_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--paginate",
+        &format!("repos/{owner_repo}/issues/{number}/comments?per_page={CONVERSATION_PAGE_SIZE}"),
+    ])
+}
+
+pub fn parse_conversation(json: &str) -> Result<Vec<Comment>> {
+    let mut comments = Vec::new();
+    for page in serde_json::Deserializer::from_str(json).into_iter::<Vec<IssueCommentJson>>() {
+        comments.extend(page.context("read gh output")?);
+    }
+    Ok(comments
+        .into_iter()
+        .map(|comment| Comment {
+            author: login(comment.user),
+            body: comment.body,
+            created_at: comment.created_at,
+        })
+        .collect())
+}
+
+pub fn line_comment_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{owner_repo}/pulls/{number}/comments"),
+        "--input",
+        "-",
+    ])
+}
+
+pub fn line_comment_input(comment: &DraftComment, commit_id: &str) -> Value {
+    json!({
+        "body": comment.body,
+        "commit_id": commit_id,
+        "path": comment.path,
+        "line": comment.line,
+        "side": review_side(comment.side),
+    })
+}
+
+pub fn thread_reply_args() -> Vec<String> {
+    owned(&["api", "graphql", "--input", "-"])
+}
+
+pub fn thread_reply_input(thread_id: &str, body: &str) -> Value {
+    json!({
+        "query": THREAD_REPLY_MUTATION,
+        "variables": { "threadId": thread_id, "body": body },
+    })
+}
+
+pub fn head_commit_args(number: u64) -> Vec<String> {
+    owned(&[
+        "pr",
+        "view",
+        &number.to_string(),
+        "--json",
+        "headRefOid",
+        "--jq",
+        ".headRefOid",
+    ])
+}
+
+fn review_side(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Old => "LEFT",
+        DiffSide::New => "RIGHT",
+    }
 }
 
 fn search_query(owner_repo: &str, filter: &str) -> String {
@@ -703,6 +800,12 @@ impl GitHub {
     fn gh(&self, args: &[String]) -> Result<String> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         cli::run("gh", &args, &self.repo).map_err(with_scope_hint)
+    }
+
+    fn gh_with_input(&self, args: &[String], input: &Value) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        cli::run_with_input("gh", &args, &self.repo, Some(&input.to_string()))
+            .map_err(with_scope_hint)
     }
 
     fn graphql(&self, query: &str, extra: &[(&'static str, Value)]) -> Result<String> {
@@ -817,6 +920,32 @@ impl Provider for GitHub {
 
     fn head_ref(&self, number: u64) -> String {
         format!("pull/{number}/head")
+    }
+
+    fn conversation(&self, number: u64) -> Result<Vec<Comment>> {
+        parse_conversation(&self.gh(&conversation_args(&self.owner_repo()?, number))?)
+    }
+
+    fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()> {
+        let args = issue_comment_args(&self.owner_repo()?, number);
+        self.gh_with_input(&args, &comment_input(body)).map(drop)
+    }
+
+    fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()> {
+        let commit_id = self.gh(&head_commit_args(number))?;
+        let args = line_comment_args(&self.owner_repo()?, number);
+        self.gh_with_input(&args, &line_comment_input(comment, commit_id.trim()))
+            .map(drop)
+    }
+
+    fn reply_to_thread(&self, _number: u64, thread_id: &str, body: &str) -> Result<()> {
+        self.gh_with_input(&thread_reply_args(), &thread_reply_input(thread_id, body))
+            .map(drop)
+    }
+
+    fn comment_on_issue(&self, id: u64, body: &str) -> Result<()> {
+        let args = issue_comment_args(&self.owner_repo()?, id);
+        self.gh_with_input(&args, &comment_input(body)).map(drop)
     }
 }
 
@@ -1287,5 +1416,196 @@ mod tests {
     #[test]
     fn head_ref_is_the_pull_head() {
         assert_eq!(GitHub::new(PathBuf::new()).head_ref(12), "pull/12/head");
+    }
+
+    const BODY: &str = "Looks good --body \"$(id)\"";
+
+    fn without_body(args: &[String]) -> bool {
+        !args.iter().any(|arg| arg.contains(BODY))
+    }
+
+    #[test]
+    fn issue_comment_posts_the_body_as_input() {
+        let args = issue_comment_args("acme/shop", 7);
+        let input = comment_input(BODY);
+
+        assert_eq!(
+            args,
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/shop/issues/7/comments",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn conversation_lists_issue_comments_oldest_first() {
+        let args = conversation_args("acme/shop", 12);
+        let comments = parse_conversation(&fixture("pr_comments.json")).unwrap();
+
+        assert_eq!(args[0], "api");
+        assert!(
+            args.iter()
+                .any(|arg| arg.starts_with("repos/acme/shop/issues/12/comments"))
+        );
+        assert_eq!(
+            comments,
+            [
+                Comment {
+                    author: "bob".to_string(),
+                    body: "Can you add a screenshot?".to_string(),
+                    created_at: "2026-11-20T09:00:00Z".to_string(),
+                },
+                Comment {
+                    author: "alice".to_string(),
+                    body: "Added one to the description.".to_string(),
+                    created_at: "2026-11-20T10:30:00Z".to_string(),
+                },
+                Comment {
+                    author: "carol".to_string(),
+                    body: "Thanks, looks good.".to_string(),
+                    created_at: "2026-11-21T08:15:00Z".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_request_comment_posts_the_body_as_input() {
+        let args = issue_comment_args("acme/shop", 12);
+        let input = comment_input(BODY);
+
+        assert_eq!(
+            args,
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/shop/issues/12/comments",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(input, json!({ "body": BODY }));
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn line_comment_posts_a_review_comment_with_the_body_as_input() {
+        let comment = DraftComment {
+            path: "src/cart.rs".to_string(),
+            line: 40,
+            old_line: None,
+            side: DiffSide::New,
+            body: BODY.to_string(),
+        };
+
+        let args = line_comment_args("acme/shop", 12);
+        let input = line_comment_input(&comment, "abc123");
+
+        assert_eq!(
+            args,
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/acme/shop/pulls/12/comments",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(
+            input,
+            json!({
+                "body": BODY,
+                "commit_id": "abc123",
+                "path": "src/cart.rs",
+                "line": 40,
+                "side": "RIGHT",
+            })
+        );
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn thread_reply_posts_to_the_thread() {
+        let args = thread_reply_args();
+        let input = thread_reply_input("PRRT_kwDOA1", BODY);
+
+        assert_eq!(args, ["api", "graphql", "--input", "-"]);
+        assert!(
+            input["query"]
+                .as_str()
+                .unwrap()
+                .contains("addPullRequestReviewThreadReply")
+        );
+        assert_eq!(
+            input["variables"],
+            json!({ "threadId": "PRRT_kwDOA1", "body": BODY })
+        );
+        assert!(without_body(&args));
+    }
+
+    #[test]
+    fn line_comment_on_the_old_side_posts_left() {
+        let comment = DraftComment {
+            path: "src/cart.rs".to_string(),
+            line: 38,
+            old_line: None,
+            side: DiffSide::Old,
+            body: BODY.to_string(),
+        };
+
+        let input = line_comment_input(&comment, "abc123");
+
+        assert_eq!(input["side"], json!("LEFT"));
+        assert_eq!(input["line"], json!(38));
+    }
+
+    #[test]
+    fn thread_reply_keeps_the_body_out_of_the_query() {
+        let input = thread_reply_input("PRRT_kwDOA1", BODY);
+
+        assert!(!input["query"].as_str().unwrap().contains(BODY));
+        assert_eq!(input["variables"]["body"], json!(BODY));
+    }
+
+    #[test]
+    fn head_commit_reads_the_pr_head_oid() {
+        let args = head_commit_args(12);
+
+        assert_eq!(
+            args,
+            [
+                "pr",
+                "view",
+                "12",
+                "--json",
+                "headRefOid",
+                "--jq",
+                ".headRefOid"
+            ]
+        );
+    }
+
+    #[test]
+    fn conversation_reads_every_page() {
+        let args = conversation_args("acme/shop", 12);
+        let comments = parse_conversation(&fixture("pr_comments_pages.json")).unwrap();
+
+        assert!(args.iter().any(|arg| arg == "--paginate"));
+        assert_eq!(
+            comments
+                .iter()
+                .map(|comment| comment.author.as_str())
+                .collect::<Vec<_>>(),
+            ["bob", "alice", "carol"]
+        );
     }
 }

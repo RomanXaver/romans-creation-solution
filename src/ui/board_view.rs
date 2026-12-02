@@ -1,22 +1,26 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::list::ListItem;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, h_flex, h_resizable, resizable_panel, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
 };
 
 use crate::paths;
 use crate::provider::{self, Board, Issue, IssueDetail, Label, cache, fill_label_colors};
 use crate::theme::black_or_white_on;
+use crate::ui::comment_box::{self, COMMENT_PLACEHOLDER, CommentBox, CommentBoxEvent};
+use crate::ui::panes::{self, Pane};
 use crate::ui::{error_banner, muted, show_error};
 
 const BOARD_KEY: &str = "board";
-const PANEL_WIDTH: f32 = 420.;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoardEvent {
@@ -33,10 +37,13 @@ pub struct BoardView {
     error: Option<SharedString>,
     selected: Option<u64>,
     detail: Option<IssueDetail>,
+    comment_box: Entity<CommentBox>,
     focus_handle: FocusHandle,
     _cache_task: Task<()>,
     refresh_task: Task<()>,
     detail_task: Task<()>,
+    comment_task: Task<()>,
+    _comment_subscription: Subscription,
 }
 
 impl BoardView {
@@ -58,6 +65,12 @@ impl BoardView {
                 cx.notify();
             });
         });
+        let comment_box = cx.new(|cx| CommentBox::new(COMMENT_PLACEHOLDER, window, cx));
+        let comment_subscription =
+            cx.subscribe_in(&comment_box, window, |this, _, event, window, cx| {
+                let CommentBoxEvent::Submit(body) = event;
+                this.post_comment(body.clone(), window, cx);
+            });
         let mut view = Self {
             repo_path,
             repo,
@@ -67,10 +80,13 @@ impl BoardView {
             error: None,
             selected: None,
             detail: None,
+            comment_box,
             focus_handle: cx.focus_handle(),
             _cache_task: cache_task,
             refresh_task: Task::ready(()),
             detail_task: Task::ready(()),
+            comment_task: Task::ready(()),
+            _comment_subscription: comment_subscription,
         };
         view.refresh(window, cx);
         view
@@ -121,9 +137,17 @@ impl BoardView {
     }
 
     fn open_issue(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected != Some(id) {
+            self.comment_box
+                .update(cx, |comment_box, cx| comment_box.clear(window, cx));
+        }
         self.selected = Some(id);
         self.detail = None;
         cx.notify();
+        self.load_detail(id, window, cx);
+    }
+
+    fn load_detail(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let repo = self.repo_path.clone();
         let load = cx.background_spawn(async move { provider::for_repo(&repo)?.issue(id) });
         self.detail_task = cx.spawn_in(window, async move |this, cx| {
@@ -153,6 +177,34 @@ impl BoardView {
         });
     }
 
+    fn post_comment(&mut self, body: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        let repo = self.repo_path.clone();
+        self.comment_task = comment_box::post_comment(
+            self.comment_box.clone(),
+            move || provider::for_repo(&repo)?.comment_on_issue(id, &body),
+            move |this: &mut Self, result, window, cx| match result {
+                Ok(()) => {
+                    if this.selected == Some(id) {
+                        this.comment_box
+                            .update(cx, |comment_box, cx| comment_box.clear(window, cx));
+                        this.load_detail(id, window, cx);
+                    }
+                }
+                Err(err) => show_error(
+                    &mut this.error,
+                    format!("Could not comment on issue #{id}: {err:#}"),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn close_issue(&mut self) {
         self.selected = None;
         self.detail = None;
@@ -162,37 +214,35 @@ impl BoardView {
     fn render_card(&self, issue: &Issue, cx: &Context<Self>) -> AnyElement {
         let id = issue.id;
         let selected = self.selected == Some(id);
-        v_flex()
-            .id(("issue-card", id))
-            .p_2()
-            .gap_1()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(if selected {
-                cx.theme().ring
-            } else {
-                cx.theme().border
-            })
-            .bg(cx.theme().background)
-            .cursor_pointer()
-            .hover(|this| this.bg(cx.theme().accent))
+        ListItem::new(("issue-card", id))
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .selected(selected)
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("#{id}")),
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("#{id}")),
+                    )
+                    .child(div().text_sm().underline().child(issue.title.clone()))
+                    .children(label_chips(issue, cx))
+                    .when(!issue.assignees.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(issue.assignees.join(", ")),
+                        )
+                    }),
             )
-            .child(div().text_sm().underline().child(issue.title.clone()))
-            .children(label_chips(issue, cx))
-            .when(!issue.assignees.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .truncate()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(issue.assignees.join(", ")),
-                )
-            })
             .on_click(cx.listener(move |this, _, window, cx| this.open_issue(id, window, cx)))
             .into_any_element()
     }
@@ -236,9 +286,6 @@ impl BoardView {
                     .id(("board-column", index))
                     .flex_1()
                     .min_h_0()
-                    .px_2()
-                    .pb_2()
-                    .gap_2()
                     .overflow_y_scroll()
                     .children(cards),
             )
@@ -313,11 +360,7 @@ impl BoardView {
             Some(detail) => render_discussion(detail, cx),
         };
         v_flex()
-            .flex_none()
-            .w(px(PANEL_WIDTH))
-            .h_full()
-            .border_l_1()
-            .border_color(cx.theme().border)
+            .size_full()
             .child(header)
             .child(
                 v_flex()
@@ -329,7 +372,8 @@ impl BoardView {
                     .overflow_y_scroll()
                     .text_sm()
                     .child(description)
-                    .child(extra),
+                    .child(extra)
+                    .child(self.comment_box.clone()),
             )
             .into_any_element()
     }
@@ -481,19 +525,19 @@ impl Render for BoardView {
                 this.child(error_banner(error, cx))
             })
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .p_2()
-                            .gap_2()
-                            .children(columns),
-                    )
-                    .children(panel),
+                div().flex_1().min_h_0().child(
+                    h_resizable("board-layout")
+                        .on_resize(panes::save_on_resize(Pane::BoardPanel, 1))
+                        .child(
+                            resizable_panel()
+                                .child(h_flex().size_full().p_2().gap_2().children(columns)),
+                        )
+                        .child(
+                            panes::saved_panel(Pane::BoardPanel, cx)
+                                .visible(panel.is_some())
+                                .children(panel),
+                        ),
+                ),
             )
     }
 }
