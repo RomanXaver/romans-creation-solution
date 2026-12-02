@@ -84,6 +84,17 @@ pub fn stage_started(workflow: &Workflow, task: &Task, exists: impl Fn(ThreadId)
         .is_some_and(|stage| thread_for_stage(&task.stage_state, &stage.name, exists).is_some())
 }
 
+pub fn stage_to_offer<'a>(
+    workflow: &'a Workflow,
+    task: &Task,
+    threads: &HashMap<ThreadId, ThreadStatus>,
+) -> Option<&'a StageConfig> {
+    if stage_started(workflow, task, |id| threads.contains_key(&id)) {
+        return None;
+    }
+    stage_to_start(workflow, task)
+}
+
 pub fn can_rerun_review(
     state: &StageState,
     stage: &str,
@@ -560,6 +571,37 @@ mod tests {
 
         assert!(stage_started(&workflow, &task, |id| id == thread));
         assert!(!stage_started(&workflow, &task, |_| false));
+    }
+
+    #[test]
+    fn a_fresh_task_is_offered_the_first_stage() {
+        let workflow = default_workflow();
+
+        let offered = stage_to_offer(&workflow, &task(None), &HashMap::new());
+
+        assert_eq!(offered.map(|stage| stage.name.as_str()), Some("Plan"));
+    }
+
+    #[test]
+    fn a_stage_without_a_thread_is_offered_to_start() {
+        let workflow = default_workflow();
+
+        let offered = stage_to_offer(&workflow, &task(Some("TDD")), &HashMap::new());
+
+        assert_eq!(offered.map(|stage| stage.name.as_str()), Some("TDD"));
+    }
+
+    #[test]
+    fn a_started_stage_is_not_offered_to_start() {
+        let mut task = task(Some("TDD"));
+        let thread = ThreadId::new();
+        task.stage_state.threads.push(StageThread {
+            stage: "TDD".to_string(),
+            thread,
+        });
+        let threads = HashMap::from([(thread, ThreadStatus::Idle)]);
+
+        assert_eq!(stage_to_offer(&default_workflow(), &task, &threads), None);
     }
 
     fn review_state(thread: ThreadId) -> StageState {

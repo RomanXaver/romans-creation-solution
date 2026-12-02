@@ -7,13 +7,16 @@ use gpui_kit::{
 };
 
 use crate::model::{Task, View};
+use crate::stages::diagram;
 use crate::terminal::TerminalPanel;
 use crate::ui::agent_view::AgentView;
 use crate::ui::editor_view::EditorView;
 use crate::ui::git_view::GitView;
+use crate::ui::workflow_view::WorkflowView;
 
-const VIEWS: [(View, &str); 4] = [
+const VIEWS: [(View, &str); 5] = [
     (View::Agent, "Agent"),
+    (View::Workflow, "Workflow"),
     (View::Git, "Git"),
     (View::Editor, "Editor"),
     (View::Terminal, "Terminal"),
@@ -30,12 +33,17 @@ pub fn placeholder(text: impl Into<SharedString>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+pub struct TaskViews {
+    pub agent: Option<Entity<AgentView>>,
+    pub workflow: Option<Entity<WorkflowView>>,
+    pub git: Option<Entity<GitView>>,
+    pub editor: Option<Entity<EditorView>>,
+    pub terminal: Option<Entity<TerminalPanel>>,
+}
+
 pub fn render_task_view(
     task: &Task,
-    agent: Option<Entity<AgentView>>,
-    git: Option<Entity<GitView>>,
-    editor: Option<Entity<EditorView>>,
-    terminal: Option<Entity<TerminalPanel>>,
+    views: TaskViews,
     on_view: impl Fn(View, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
@@ -75,19 +83,26 @@ pub fn render_task_view(
                 .children(VIEWS.iter().map(|(_, label)| *label)),
         );
     let body = match task.view {
-        View::Agent => agent.map_or_else(
+        View::Agent => views.agent.map_or_else(
             || placeholder("The agent is not available", cx),
             IntoElement::into_any_element,
         ),
-        View::Git => git.map_or_else(
+        View::Workflow if !diagram::has_workflow(task) => {
+            placeholder("This task has no workflow", cx)
+        }
+        View::Workflow => views.workflow.map_or_else(
+            || placeholder("The workflow is not available", cx),
+            IntoElement::into_any_element,
+        ),
+        View::Git => views.git.map_or_else(
             || placeholder("Git is not available", cx),
             IntoElement::into_any_element,
         ),
-        View::Editor => editor.map_or_else(
+        View::Editor => views.editor.map_or_else(
             || placeholder("The editor is not available", cx),
             IntoElement::into_any_element,
         ),
-        View::Terminal => terminal.map_or_else(
+        View::Terminal => views.terminal.map_or_else(
             || placeholder("Terminal is not available", cx),
             IntoElement::into_any_element,
         ),
@@ -97,4 +112,23 @@ pub fn render_task_view(
         .child(header)
         .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_workflow_tab_comes_second() {
+        assert_eq!(
+            VIEWS,
+            [
+                (View::Agent, "Agent"),
+                (View::Workflow, "Workflow"),
+                (View::Git, "Git"),
+                (View::Editor, "Editor"),
+                (View::Terminal, "Terminal"),
+            ]
+        );
+    }
 }

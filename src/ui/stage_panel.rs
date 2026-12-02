@@ -8,8 +8,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 
@@ -17,7 +17,8 @@ use crate::agents::thread::{ThreadId, ThreadStatus};
 use crate::model::{Task, TaskKind};
 use crate::provider::ReviewVerdict;
 use crate::stages::drafts::MrDraft;
-use crate::stages::flow::{self, StageMark, StagePaths, TaskFiles, stage_to_start};
+use crate::stages::findings::Finding;
+use crate::stages::flow::{self, StageMark, StagePaths, TaskFiles};
 use crate::stages::workflow::Workflow;
 use crate::stages::{StageKind, StageMove, active_stage, stage_kind};
 use crate::theme;
@@ -195,6 +196,26 @@ impl StagePanel {
         cx.notify();
     }
 
+    pub fn task(&self) -> &Task {
+        &self.task
+    }
+
+    pub fn workflow(&self) -> &Workflow {
+        &self.workflow
+    }
+
+    pub fn threads(&self) -> &HashMap<ThreadId, ThreadStatus> {
+        &self.threads
+    }
+
+    pub fn files(&self) -> &TaskFiles {
+        &self.files
+    }
+
+    pub fn request(&mut self, event: StageEvent, cx: &mut Context<Self>) {
+        cx.emit(event);
+    }
+
     fn fill_mr_inputs(&self, draft: &MrDraft, window: &mut Window, cx: &mut Context<Self>) {
         let inputs = &self.mr_inputs;
         inputs.commit_message.update(cx, |input, cx| {
@@ -335,42 +356,6 @@ impl StagePanel {
             }))
     }
 
-    fn render_moves(&self, cx: &Context<Self>) -> impl IntoElement {
-        let stage = active_stage(&self.workflow, &self.task);
-        let findings = self.files.findings();
-        let enabled = |step| flow::can_move(step, stage, &self.task.stage_state, findings);
-        let button = |id: &'static str, label: &'static str, step: StageMove| {
-            Button::new(id)
-                .label(label)
-                .xsmall()
-                .outline()
-                .disabled(!enabled(step))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(StageEvent::Move(step))))
-        };
-        h_flex()
-            .gap_1()
-            .child(button("stage-back", "Back", StageMove::Back))
-            .child(button("stage-skip", "Skip", StageMove::Skip))
-            .child(button("stage-next", "Next", StageMove::Next))
-    }
-
-    fn render_start(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let stage = stage_to_start(&self.workflow, &self.task)?;
-        if flow::stage_started(&self.workflow, &self.task, |id| {
-            self.threads.contains_key(&id)
-        }) {
-            return None;
-        }
-        Some(
-            Button::new("start-stage")
-                .label(format!("Start {}", stage.name))
-                .small()
-                .primary()
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(StageEvent::StartStage)))
-                .into_any_element(),
-        )
-    }
-
     fn render_stage_body(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let stage = active_stage(&self.workflow, &self.task)?;
         Some(match stage_kind(stage) {
@@ -382,12 +367,21 @@ impl StagePanel {
     }
 
     fn render_feature(&self, cx: &Context<Self>) -> AnyElement {
+        let panel = cx.entity();
+        let controls = stage_controls(
+            "stage",
+            &self.workflow,
+            &self.task,
+            &self.threads,
+            self.files.findings(),
+            move |event, _, cx| panel.update(cx, |panel, cx| panel.request(event, cx)),
+        );
         v_flex()
             .size_full()
             .gap_3()
             .child(self.render_stage_bar(cx))
-            .child(self.render_moves(cx))
-            .children(self.render_start(cx))
+            .child(controls.moves)
+            .children(controls.start)
             .child(
                 v_flex()
                     .id("stage-body")
@@ -399,6 +393,47 @@ impl StagePanel {
             )
             .into_any_element()
     }
+}
+
+pub struct StageControls {
+    pub moves: AnyElement,
+    pub start: Option<AnyElement>,
+}
+
+pub fn stage_controls(
+    id: &str,
+    workflow: &Workflow,
+    task: &Task,
+    threads: &HashMap<ThreadId, ThreadStatus>,
+    findings: Option<&[Finding]>,
+    on_event: impl Fn(StageEvent, &mut Window, &mut App) + Clone + 'static,
+) -> StageControls {
+    let stage = active_stage(workflow, task);
+    let button = |name: &str, label: &'static str, step: StageMove| {
+        let on_event = on_event.clone();
+        Button::new(SharedString::from(format!("{id}-{name}")))
+            .label(label)
+            .xsmall()
+            .outline()
+            .disabled(!flow::can_move(step, stage, &task.stage_state, findings))
+            .on_click(move |_, window, cx| on_event(StageEvent::Move(step), window, cx))
+    };
+    let moves = h_flex()
+        .gap_1()
+        .child(button("back", "Back", StageMove::Back))
+        .child(button("skip", "Skip", StageMove::Skip))
+        .child(button("next", "Next", StageMove::Next))
+        .into_any_element();
+    let start = flow::stage_to_offer(workflow, task, threads).map(|stage| {
+        let on_event = on_event.clone();
+        Button::new(SharedString::from(format!("{id}-start")))
+            .label(format!("Start {}", stage.name))
+            .small()
+            .primary()
+            .on_click(move |_, window, cx| on_event(StageEvent::StartStage, window, cx))
+            .into_any_element()
+    });
+    StageControls { moves, start }
 }
 
 impl Render for StagePanel {

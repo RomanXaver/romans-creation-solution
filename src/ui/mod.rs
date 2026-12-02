@@ -21,6 +21,7 @@ pub mod state;
 pub mod status_bar;
 pub mod task_view;
 pub mod thread_view;
+pub mod workflow_view;
 
 pub fn notify_error(message: String, window: &mut Window, cx: &mut App) {
     log::error!("{message}");
