@@ -98,6 +98,7 @@ impl InboxView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .underline()
                     .child(item.title.clone()),
             )
     }

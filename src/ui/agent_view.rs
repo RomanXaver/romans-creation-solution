@@ -24,7 +24,6 @@ use crate::git::Repo;
 use crate::model::{Task, TaskKind};
 use crate::provider::{self, DraftComment};
 use crate::stages::findings::{Finding, line_in_diff};
-use crate::ui::Glow as _;
 use crate::ui::dialogs::open_confirm_dialog;
 use crate::ui::diff_pane::{DiffNote, DiffPane};
 use crate::ui::notify_error;
@@ -377,7 +376,6 @@ impl AgentView {
         &self,
         status: &ThreadStatus,
         deleting: bool,
-        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let state = composer_state(status, deleting);
@@ -395,7 +393,6 @@ impl AgentView {
             Button::new("send-prompt")
                 .icon(IconName::ArrowUp)
                 .primary()
-                .when(state.can_send, |button| button.glow(cx))
                 .disabled(!state.can_send)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)))
         };
@@ -411,13 +408,10 @@ impl AgentView {
                     .gap_2()
                     .items_end()
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Textarea::new(&self.input)
-                                .disabled(!state.can_send)
-                                .when(state.can_send, |input| {
-                                    input.focus_glow(&self.input.focus_handle(cx), window, cx)
-                                }),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Textarea::new(&self.input).disabled(!state.can_send)),
                     )
                     .child(action),
             )
@@ -427,7 +421,6 @@ impl AgentView {
         &self,
         status: &ThreadStatus,
         deleting: bool,
-        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         div()
@@ -447,7 +440,7 @@ impl AgentView {
                             .font_weight(FontWeight::MEDIUM)
                             .child("What should the agent do?"),
                     )
-                    .child(self.render_composer(status, deleting, window, cx)),
+                    .child(self.render_composer(status, deleting, cx)),
             )
             .into_any_element()
     }
@@ -480,10 +473,10 @@ impl Focusable for AgentView {
 }
 
 impl Render for AgentView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.threads.get(self.active).cloned();
         let main = match active {
-            None => self.render_start(&ThreadStatus::Idle, false, window, cx),
+            None => self.render_start(&ThreadStatus::Idle, false, cx),
             Some(view) => {
                 let thread = view.read(cx).thread().clone();
                 self.mark_seen_when_done(&thread, cx);
@@ -491,7 +484,7 @@ impl Render for AgentView {
                 let record = thread.read(cx).record();
                 let status = record.status.clone();
                 let body = if record.entries.is_empty() {
-                    self.render_start(&status, deleting, window, cx)
+                    self.render_start(&status, deleting, cx)
                 } else {
                     v_flex()
                         .size_full()
@@ -499,7 +492,7 @@ impl Render for AgentView {
                         .child(
                             div()
                                 .p_4()
-                                .child(self.render_composer(&status, deleting, window, cx)),
+                                .child(self.render_composer(&status, deleting, cx)),
                         )
                         .into_any_element()
                 };

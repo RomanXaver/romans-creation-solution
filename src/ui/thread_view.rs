@@ -21,7 +21,6 @@ use crate::agents::connection::{AgentThread, AgentThreadEvent};
 use crate::agents::thread::{
     Chunk, Entry, PermissionKind, PermissionPrompt, ToolCallEntry, ToolContent, ToolStatus,
 };
-use crate::ui::Glow as _;
 use crate::ui::diff_pane::{changed_ranges, themed_diff};
 
 const MAX_DIFF_ROWS: usize = 16;
@@ -285,7 +284,7 @@ impl ThreadView {
             .child(header)
             .children(content)
             .when_some(call.permission.as_ref(), |this, prompt| {
-                this.child(self.render_permission(ix, &call.id, prompt, cx))
+                this.child(self.render_permission(ix, &call.id, prompt))
             })
             .into_any_element()
     }
@@ -312,7 +311,6 @@ impl ThreadView {
         ix: usize,
         tool_call_id: &str,
         prompt: &PermissionPrompt,
-        cx: &App,
     ) -> AnyElement {
         let buttons = prompt.options.iter().enumerate().map(|(option, choice)| {
             let thread = self.thread.clone();
@@ -326,7 +324,7 @@ impl ThreadView {
                 .label(choice.label.clone())
                 .map(|button| {
                     if allow {
-                        button.primary().glow(cx)
+                        button.primary()
                     } else {
                         button.outline()
                     }

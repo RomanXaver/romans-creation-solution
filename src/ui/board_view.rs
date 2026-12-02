@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::paths;
 use crate::provider::{self, Board, Issue, IssueDetail, Label, cache, fill_label_colors};
 use crate::theme::black_or_white_on;
-use crate::ui::{Glow as _, error_banner, muted, show_error};
+use crate::ui::{error_banner, muted, show_error};
 
 const BOARD_KEY: &str = "board";
 const PANEL_WIDTH: f32 = 420.;
@@ -166,7 +166,7 @@ impl BoardView {
             .id(("issue-card", id))
             .p_2()
             .gap_1()
-            .rounded_md()
+            .rounded(cx.theme().radius)
             .border_1()
             .border_color(if selected {
                 cx.theme().ring
@@ -182,7 +182,7 @@ impl BoardView {
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("#{id}")),
             )
-            .child(div().text_sm().child(issue.title.clone()))
+            .child(div().text_sm().underline().child(issue.title.clone()))
             .children(label_chips(issue, cx))
             .when(!issue.assignees.is_empty(), |this| {
                 this.child(
@@ -209,7 +209,7 @@ impl BoardView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .rounded_md()
+            .rounded(cx.theme().radius)
             .bg(cx.theme().secondary)
             .child(
                 h_flex()
@@ -298,7 +298,6 @@ impl BoardView {
                             .label("Start task")
                             .small()
                             .primary()
-                            .glow(cx)
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(BoardEvent::StartTask(start.clone()))
                             })),
@@ -462,7 +461,6 @@ impl Render for BoardView {
                     .label("New task")
                     .small()
                     .primary()
-                    .glow(cx)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(BoardEvent::NewTask))),
             );
         let columns: Vec<AnyElement> = self
