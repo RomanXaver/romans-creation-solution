@@ -21,7 +21,10 @@ use gpui_kit::{
     px,
 };
 
-use crate::dotagents::{MemoryHit, Skill, list_skills, read_rules, search_memory, write_rules};
+use crate::dotagents::{
+    MemoryHit, Skill, list_skills, read_rules, search_memory, write_rules, write_skill,
+};
+use crate::ui::dialogs::open_confirm_dialog;
 use crate::ui::panes::{self, Pane};
 use crate::ui::{muted, notify_error, task_view};
 use crate::update::load_install;
@@ -79,6 +82,8 @@ fn read_file(path: &Path) -> Result<OpenFile> {
     })
 }
 
+type EditorAction = fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>);
+
 struct SettingsData {
     rules: String,
     skills: Vec<Skill>,
@@ -104,7 +109,9 @@ pub struct SettingsView {
     rules_input: Entity<TextareaState>,
     rules_saved: String,
     skills: Vec<Skill>,
-    open_skill: Option<OpenFile>,
+    open_skill: Option<PathBuf>,
+    skill_input: Entity<TextareaState>,
+    skill_saved: String,
     memory_input: Entity<InputState>,
     memory_hits: Vec<MemoryHit>,
     open_memory: Option<OpenFile>,
@@ -118,19 +125,25 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let rules_input = cx.new(|cx| TextareaState::new(window, cx));
+        let skill_input = cx.new(|cx| TextareaState::new(window, cx));
         let memory_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search memory"));
-        let subscriptions = vec![
-            cx.subscribe(&rules_input, |_, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
+        let mut subscriptions: Vec<Subscription> = [&rules_input, &skill_input]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe(input, |_, _, event, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+        subscriptions.push(
             cx.subscribe_in(&memory_input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.schedule_memory_search(window, cx);
                 }
             }),
-        ];
+        );
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             section: Section::Appearance,
@@ -141,6 +154,8 @@ impl SettingsView {
             rules_saved: String::new(),
             skills: Vec::new(),
             open_skill: None,
+            skill_input,
+            skill_saved: String::new(),
             memory_input,
             memory_hits: Vec::new(),
             open_memory: None,
@@ -156,6 +171,10 @@ impl SettingsView {
 
     fn rules_dirty(&self, cx: &App) -> bool {
         self.rules_input.read(cx).value() != self.rules_saved.as_str()
+    }
+
+    fn skill_dirty(&self, cx: &App) -> bool {
+        self.skill_input.read(cx).value() != self.skill_saved.as_str()
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,8 +197,11 @@ impl SettingsView {
         self.skills = data.skills;
         self.harnesses = data.harnesses;
         self.can_update = data.can_update;
-        self.open_skill = reopen(self.open_skill.take());
-        self.open_memory = reopen(self.open_memory.take());
+        if !self.skill_dirty(cx) {
+            let file = reopen(self.open_skill.as_deref());
+            self.set_skill(file, window, cx);
+        }
+        self.open_memory = reopen(self.open_memory.as_ref().map(|open| open.path.as_path()));
         self.schedule_memory_search(window, cx);
         cx.notify();
     }
@@ -226,6 +248,101 @@ impl SettingsView {
         .detach();
     }
 
+    fn set_skill(&mut self, file: Option<OpenFile>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = file
+            .as_ref()
+            .map(|file| file.text.to_string())
+            .unwrap_or_default();
+        self.skill_input.update(cx, |input, cx| {
+            if input.value() == text {
+                return;
+            }
+            input.set_value(text.clone(), window, cx);
+        });
+        self.skill_saved = text;
+        self.open_skill = file.map(|file| file.path);
+    }
+
+    fn skill_name(&self, path: &Path) -> String {
+        self.skills
+            .iter()
+            .find(|skill| skill.path == path)
+            .map_or_else(|| path.display().to_string(), |skill| skill.name.clone())
+    }
+
+    fn show_skill(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = Self::open(path, window, cx) else {
+            return;
+        };
+        self.set_skill(Some(file), window, cx);
+        cx.notify();
+    }
+
+    fn choose_skill(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.open_skill.as_deref() else {
+            return self.show_skill(&path, window, cx);
+        };
+        if open == path {
+            return;
+        }
+        if !self.skill_dirty(cx) {
+            return self.show_skill(&path, window, cx);
+        }
+        let view = cx.entity();
+        open_confirm_dialog(
+            format!("Discard changes to {}?", self.skill_name(open)).into(),
+            "Your unsaved edits will be lost.",
+            "Discard",
+            window,
+            cx,
+            move |window, cx| view.update(cx, |this, cx| this.show_skill(&path, window, cx)),
+        );
+    }
+
+    fn save_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.open_skill.clone() else {
+            return;
+        };
+        let text = self.skill_input.read(cx).value().to_string();
+        let write = cx.background_spawn({
+            let (path, text) = (path.clone(), text.clone());
+            async move { write_skill(&path, &text) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = write.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    if this.open_skill.as_ref() == Some(&path) {
+                        this.skill_saved = text;
+                    }
+                    this.reload(window, cx);
+                    cx.notify();
+                }
+                Err(err) => notify_error(format!("Could not save the skill: {err:#}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn revert_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.open_skill.clone() else {
+            return;
+        };
+        let read = cx.background_spawn(async move { read_file(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = read.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(file) if this.open_skill.as_ref() == Some(&file.path) => {
+                    this.set_skill(Some(file), window, cx);
+                    cx.notify();
+                }
+                Ok(_) => {}
+                Err(err) => notify_error(format!("{err:#}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
     fn schedule_memory_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.memory_input.read(cx).value().to_string();
         let memory_dir = self.memory_dir.clone();
@@ -252,10 +369,11 @@ impl SettingsView {
     }
 
     fn render_nav(&self, cx: &mut Context<Self>) -> AnyElement {
-        let dirty = self.rules_dirty(cx);
+        let (rules_dirty, skill_dirty) = (self.rules_dirty(cx), self.skill_dirty(cx));
         let items = SECTIONS.into_iter().enumerate().map(|(ix, section)| {
             let label = match section {
-                Section::Rules if dirty => "Rules \u{2022}".to_string(),
+                Section::Rules if rules_dirty => "Rules \u{2022}".to_string(),
+                Section::Skills if skill_dirty => "Skills \u{2022}".to_string(),
                 _ => section.title().to_string(),
             };
             Button::new(("settings-section", ix))
@@ -327,41 +445,30 @@ impl SettingsView {
     }
 
     fn rules(&self, cx: &mut Context<Self>) -> AnyElement {
-        let dirty = self.rules_dirty(cx);
-        let header = h_flex()
-            .gap_2()
-            .child(title("Rules", cx))
-            .child(muted("~/.agents/AGENTS.md", cx))
-            .when(dirty, |this| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().warning)
-                        .child("Unsaved changes"),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                Button::new("revert-rules")
-                    .outline()
-                    .small()
-                    .label("Revert")
-                    .on_click(cx.listener(|this, _, window, cx| this.revert_rules(window, cx))),
-            )
-            .child(
-                Button::new("save-rules")
-                    .primary()
-                    .small()
-                    .label("Save")
-                    .disabled(!dirty)
-                    .on_click(cx.listener(|this, _, window, cx| this.save_rules(window, cx))),
-            );
-        v_flex()
-            .size_full()
-            .gap_2()
-            .child(header)
-            .child(Textarea::new(&self.rules_input).flex_1().min_h_0())
-            .into_any_element()
+        editor(
+            "Rules",
+            "~/.agents/AGENTS.md",
+            &self.rules_input,
+            self.rules_dirty(cx),
+            Self::revert_rules,
+            Self::save_rules,
+            cx,
+        )
+    }
+
+    fn skill_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(path) = self.open_skill.as_deref() else {
+            return task_view::placeholder("Choose a skill", cx);
+        };
+        editor(
+            self.skill_name(path),
+            path.display().to_string(),
+            &self.skill_input,
+            self.skill_dirty(cx),
+            Self::revert_skill,
+            Self::save_skill,
+            cx,
+        )
     }
 
     fn skills(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -370,10 +477,7 @@ impl SettingsView {
         }
         let rows = self.skills.iter().enumerate().map(|(ix, skill)| {
             let path = skill.path.clone();
-            let selected = self
-                .open_skill
-                .as_ref()
-                .is_some_and(|open| open.path == skill.path);
+            let selected = self.open_skill.as_ref() == Some(&skill.path);
             ListItem::new(("skill", ix))
                 .px_3()
                 .py_1()
@@ -394,8 +498,7 @@ impl SettingsView {
                         ),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_skill = Self::open(&path, window, cx);
-                    cx.notify();
+                    this.choose_skill(path.clone(), window, cx)
                 }))
         });
         list_and_detail(
@@ -405,7 +508,7 @@ impl SettingsView {
                 .overflow_y_scroll()
                 .children(rows)
                 .into_any_element(),
-            file_view(self.open_skill.as_ref(), "Choose a skill", cx),
+            self.skill_editor(cx),
             cx,
         )
     }
@@ -463,9 +566,8 @@ impl SettingsView {
     }
 }
 
-fn reopen(open: Option<OpenFile>) -> Option<OpenFile> {
-    let path = open?.path;
-    read_file(&path)
+fn reopen(path: Option<&Path>) -> Option<OpenFile> {
+    read_file(path?)
         .inspect_err(|err| log::warn!("{err:#}"))
         .ok()
 }
@@ -489,11 +591,56 @@ fn file_view(open: Option<&OpenFile>, empty: &'static str, cx: &App) -> AnyEleme
         .into_any_element()
 }
 
-fn title(text: &'static str, cx: &App) -> gpui_kit::Div {
+fn editor(
+    title_text: impl Into<SharedString>,
+    path: impl Into<SharedString>,
+    input: &Entity<TextareaState>,
+    dirty: bool,
+    revert: EditorAction,
+    save: EditorAction,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let header = h_flex()
+        .gap_2()
+        .child(title(title_text, cx))
+        .child(muted(path, cx))
+        .when(dirty, |this| {
+            this.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().warning)
+                    .child("Unsaved changes"),
+            )
+        })
+        .child(div().flex_1())
+        .child(
+            Button::new("revert-file")
+                .outline()
+                .small()
+                .label("Revert")
+                .on_click(cx.listener(move |this, _, window, cx| revert(this, window, cx))),
+        )
+        .child(
+            Button::new("save-file")
+                .primary()
+                .small()
+                .label("Save")
+                .disabled(!dirty)
+                .on_click(cx.listener(move |this, _, window, cx| save(this, window, cx))),
+        );
+    v_flex()
+        .size_full()
+        .gap_2()
+        .child(header)
+        .child(Textarea::new(input).flex_1().min_h_0())
+        .into_any_element()
+}
+
+fn title(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
     div()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(cx.theme().foreground)
-        .child(text)
+        .child(text.into())
 }
 
 fn section(title_text: &'static str, cx: &App) -> gpui_kit::Div {
