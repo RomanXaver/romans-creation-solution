@@ -619,6 +619,10 @@ pub fn assign_to_me_args(id: u64) -> Vec<String> {
     owned(&["issue", "edit", &id.to_string(), "--add-assignee", "@me"])
 }
 
+pub fn mark_ready_args(number: u64) -> Vec<String> {
+    owned(&["pr", "ready", &number.to_string()])
+}
+
 pub fn add_item_args(target: &MoveTarget) -> Vec<String> {
     graphql_args(
         ADD_ITEM_MUTATION,
@@ -762,6 +766,10 @@ impl Provider for GitHub {
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
         self.gh(&assign_to_me_args(id)).map(drop)
+    }
+
+    fn mark_ready(&self, number: u64) -> Result<()> {
+        self.gh(&mark_ready_args(number)).map(drop)
     }
 
     fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
@@ -1143,6 +1151,11 @@ mod tests {
             create_issue_args("Add cart", "Body"),
             ["issue", "create", "--title", "Add cart", "--body", "Body"]
         );
+    }
+
+    #[test]
+    fn mark_ready_takes_the_pull_request_out_of_draft() {
+        assert_eq!(mark_ready_args(7), ["pr", "ready", "7"]);
     }
 
     #[test]

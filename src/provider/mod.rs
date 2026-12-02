@@ -201,6 +201,7 @@ pub trait Provider: Send + Sync {
     fn merge_request_for_branch(&self, branch: &str) -> Result<Option<MergeRequest>>;
     fn diff(&self, number: u64) -> Result<String>;
     fn threads(&self, number: u64) -> Result<Vec<ReviewThread>>;
+    fn mark_ready(&self, number: u64) -> Result<()>;
     fn submit_review(
         &self,
         number: u64,

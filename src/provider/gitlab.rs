@@ -518,6 +518,10 @@ pub fn assign_args(id: u64, username: &str) -> Vec<String> {
     ])
 }
 
+pub fn mark_ready_args(number: u64) -> Vec<String> {
+    owned(&["mr", "update", &number.to_string(), "--ready"])
+}
+
 pub fn general_note(verdict: ReviewVerdict, body: &str) -> String {
     let body = body.trim();
     if verdict != ReviewVerdict::RequestChanges {
@@ -749,6 +753,10 @@ impl Provider for GitLab {
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
         self.glab(&assign_args(id, &self.username()?)).map(drop)
+    }
+
+    fn mark_ready(&self, number: u64) -> Result<()> {
+        self.glab(&mark_ready_args(number)).map(drop)
     }
 
     fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
@@ -1219,6 +1227,11 @@ mod tests {
         let lists = parse_board_lists(review_only).unwrap();
 
         assert_eq!(move_issue_args(7, BoardMove::InProgress, &lists), None);
+    }
+
+    #[test]
+    fn mark_ready_takes_the_merge_request_out_of_draft() {
+        assert_eq!(mark_ready_args(7), ["mr", "update", "7", "--ready"]);
     }
 
     #[test]
