@@ -279,6 +279,29 @@ pub fn issue_branch(id: u64, title: &str) -> String {
     format!("feat/{}", issue_slug(id, title))
 }
 
+pub fn closing_issue(body: &str) -> Option<u64> {
+    const KEYWORDS: [&str; 9] = [
+        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+    ];
+    let mut words = body.split_whitespace();
+    while let Some(word) = words.next() {
+        let word = word.strip_suffix(':').unwrap_or(word).to_lowercase();
+        if !KEYWORDS.contains(&word.as_str()) {
+            continue;
+        }
+        let digits: String = words
+            .clone()
+            .next()
+            .and_then(|next| next.strip_prefix('#'))
+            .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect())
+            .unwrap_or_default();
+        if let Ok(id) = digits.parse() {
+            return Some(id);
+        }
+    }
+    None
+}
+
 pub fn merged_task_branches(
     branches: &[String],
     merged: &[MergeRequest],
@@ -843,5 +866,25 @@ mod tests {
         assert_eq!(civil_date(0), "1970-01-01");
         assert_eq!(civil_date(11_016), "2000-02-29");
         assert_eq!(civil_date(20_000), "2024-10-04");
+    }
+
+    #[test]
+    fn closing_issue_reads_closes_fixes_and_resolves() {
+        assert_eq!(closing_issue("Closes #12"), Some(12));
+        assert_eq!(closing_issue("fixes #12"), Some(12));
+        assert_eq!(closing_issue("Resolves: #12"), Some(12));
+        assert_eq!(closing_issue("RESOLVED #12"), Some(12));
+        assert_eq!(
+            closing_issue("Adds a button\n\nCloses #12\n\nThanks"),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn closing_issue_ignores_bodies_without_a_same_repo_reference() {
+        assert_eq!(closing_issue(""), None);
+        assert_eq!(closing_issue("Related to #12"), None);
+        assert_eq!(closing_issue("Closes other/repo#12"), None);
+        assert_eq!(closing_issue("Closes #"), None);
     }
 }

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use crate::model::{
     AppState, Selection, Task, TaskId, TaskKind, View, Workspace, WorkspaceId, unix_now,
 };
+use crate::provider::{MergeRequest, closing_issue};
 use crate::stages::StageState;
 
 pub const PLAN_STAGE: &str = "Plan";
@@ -70,6 +71,12 @@ pub fn task_for_branch(state: &AppState, workspace: WorkspaceId, branch: &str) -
         .iter()
         .find(|t| t.kind != TaskKind::Main && !t.archived && t.branch.as_deref() == Some(branch))
         .map(|t| t.id)
+}
+
+pub fn issue_for_mr(state: &AppState, workspace: WorkspaceId, mr: &MergeRequest) -> Option<u64> {
+    task_for_branch(state, workspace, &mr.source_branch)
+        .and_then(|task| find_task(state, task)?.1.issue)
+        .or_else(|| closing_issue(&mr.body))
 }
 
 pub fn new_review_task(number: u64, title: &str, worktree: PathBuf) -> Task {
@@ -624,5 +631,50 @@ mod tests {
 
         assert_eq!((workspace.id, found.id), (b, id));
         assert!(find_task(&state, TaskId::new()).is_none());
+    }
+
+    fn merge_request_from(branch: &str, body: &str) -> crate::provider::MergeRequest {
+        crate::provider::MergeRequest {
+            number: 3,
+            title: "MR".to_string(),
+            body: body.to_string(),
+            author: "alice".to_string(),
+            source_branch: branch.to_string(),
+            target_branch: "main".to_string(),
+            state: crate::provider::MrState::Open,
+            draft: true,
+            pipeline: crate::provider::Pipeline::None,
+            approved_by: Vec::new(),
+            unresolved_threads: 0,
+            url: String::new(),
+            has_conflicts: false,
+            from_fork: false,
+        }
+    }
+
+    #[test]
+    fn issue_for_mr_prefers_the_task_issue_over_the_body() {
+        let mut state = AppState::default();
+        let workspace = add_workspace(&mut state, PathBuf::from("/a"), "a".to_string());
+        let mut task = feature_task("one");
+        task.issue = Some(7);
+        add_task(&mut state, workspace, task);
+
+        let mr = merge_request_from("feat/one", "Closes #12");
+
+        assert_eq!(issue_for_mr(&state, workspace, &mr), Some(7));
+    }
+
+    #[test]
+    fn issue_for_mr_falls_back_to_the_body_without_a_task() {
+        let mut state = AppState::default();
+        let workspace = add_workspace(&mut state, PathBuf::from("/a"), "a".to_string());
+        let mr = merge_request_from("feat/one", "Fixes #12");
+
+        assert_eq!(issue_for_mr(&state, workspace, &mr), Some(12));
+
+        add_task(&mut state, workspace, feature_task("one"));
+
+        assert_eq!(issue_for_mr(&state, workspace, &mr), Some(12));
     }
 }

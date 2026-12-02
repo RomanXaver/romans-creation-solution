@@ -521,6 +521,11 @@ impl AppView {
                 MrEvent::ResolveConflicts(mr) => {
                     this.resolve_conflicts(workspace, mr.clone(), window, cx)
                 }
+                MrEvent::MarkedReady(mr) => {
+                    if let Some(id) = state::issue_for_mr(&this.state, workspace, mr) {
+                        this.move_issue_to_review(workspace, id, window, cx)
+                    }
+                }
             },
         )
         .detach();
