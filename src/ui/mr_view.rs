@@ -45,6 +45,7 @@ pub struct MergeRequestsView {
     selected: Option<u64>,
     loading: bool,
     fetched: bool,
+    marking_ready: Option<u64>,
     error: Option<SharedString>,
     diff: Entity<DiffPane>,
     focus_handle: FocusHandle,
@@ -52,6 +53,7 @@ pub struct MergeRequestsView {
     refresh_task: Task<()>,
     detail_task: Task<()>,
     address_task: Task<()>,
+    ready_task: Task<()>,
 }
 
 fn pipeline_label(pipeline: Pipeline) -> Option<&'static str> {
@@ -146,6 +148,7 @@ impl MergeRequestsView {
             selected: None,
             loading: false,
             fetched: false,
+            marking_ready: None,
             error: None,
             diff: cx.new(DiffPane::new),
             focus_handle: cx.focus_handle(),
@@ -153,6 +156,7 @@ impl MergeRequestsView {
             refresh_task: Task::ready(()),
             detail_task: Task::ready(()),
             address_task: Task::ready(()),
+            ready_task: Task::ready(()),
         };
         view.refresh(window, cx);
         view
@@ -284,6 +288,36 @@ impl MergeRequestsView {
         });
     }
 
+    fn mark_ready(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.marking_ready = Some(number);
+        cx.notify();
+        let repo = self.repo_path.clone();
+        let update =
+            cx.background_spawn(async move { provider::for_repo(&repo)?.mark_ready(number) });
+        self.ready_task = cx.spawn_in(window, async move |this, cx| {
+            let result = update.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.marking_ready = None;
+                match result {
+                    Ok(()) => {
+                        window.push_notification(
+                            Notification::success(format!("#{number} is ready for review")),
+                            cx,
+                        );
+                        this.refresh(window, cx);
+                    }
+                    Err(err) => show_error(
+                        &mut this.error,
+                        format!("Could not mark #{number} as ready: {err:#}"),
+                        window,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        });
+    }
+
     fn render_row(&self, ix: usize, mr: &MergeRequest, cx: &Context<Self>) -> AnyElement {
         let number = mr.number;
         let can_address = mr.unresolved_threads > 0;
@@ -339,6 +373,9 @@ impl MergeRequestsView {
                             .child(self.review_button(("review", number), mr, cx))
                             .when(can_resolve_conflicts(mr), |this| {
                                 this.child(self.resolve_button(("resolve", number), mr, cx))
+                            })
+                            .when(mr.draft, |this| {
+                                this.child(self.ready_button(("ready", number), number, cx))
                             }),
                     ),
             )
@@ -416,6 +453,15 @@ impl MergeRequestsView {
             )
     }
 
+    fn ready_button(&self, id: impl Into<ElementId>, number: u64, cx: &Context<Self>) -> Button {
+        Button::new(id)
+            .label("Mark ready")
+            .small()
+            .outline()
+            .loading(self.marking_ready == Some(number))
+            .on_click(cx.listener(move |this, _, window, cx| this.mark_ready(number, window, cx)))
+    }
+
     fn render_detail(&self, cx: &Context<Self>) -> AnyElement {
         let Some(mr) = self.selected_mr() else {
             return task_view::placeholder("Select a merge request", cx);
@@ -440,6 +486,9 @@ impl MergeRequestsView {
                             .truncate()
                             .child(mr.title.clone()),
                     )
+                    .when(mr.draft, |this| {
+                        this.child(self.ready_button("ready-selected", mr.number, cx))
+                    })
                     .when(can_resolve_conflicts(mr), |this| {
                         this.child(self.resolve_button("resolve-selected", mr, cx))
                     })

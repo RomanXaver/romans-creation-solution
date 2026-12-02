@@ -590,6 +590,22 @@ pub fn assign_args(repo: &AzureRepo, id: u64, user: &str) -> Vec<String> {
     )
 }
 
+pub fn mark_ready_args(repo: &AzureRepo, number: u64) -> Vec<String> {
+    scoped(
+        owned(&[
+            "repos",
+            "pr",
+            "update",
+            "--id",
+            &number.to_string(),
+            "--draft",
+            "false",
+        ]),
+        repo,
+        false,
+    )
+}
+
 fn threads_route(repo: &AzureRepo, number: u64) -> Vec<String> {
     owned(&[
         "devops",
@@ -803,6 +819,10 @@ impl Provider for Azure {
     fn assign_to_me(&self, id: u64) -> Result<()> {
         let repo = self.remote()?;
         self.az(&assign_args(&repo, id, &self.me()?)).map(drop)
+    }
+
+    fn mark_ready(&self, number: u64) -> Result<()> {
+        self.az(&mark_ready_args(&self.remote()?, number)).map(drop)
     }
 
     fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
@@ -1185,6 +1205,26 @@ mod tests {
                 "https://dev.azure.com/acme",
                 "--project",
                 "Shop",
+                "--output",
+                "json"
+            ]
+        );
+    }
+
+    #[test]
+    fn mark_ready_publishes_the_draft_pull_request() {
+        assert_eq!(
+            mark_ready_args(&repo(), 12),
+            [
+                "repos",
+                "pr",
+                "update",
+                "--id",
+                "12",
+                "--draft",
+                "false",
+                "--org",
+                &repo().organization,
                 "--output",
                 "json"
             ]
