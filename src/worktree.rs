@@ -217,56 +217,6 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeInfo>> {
     Ok(worktrees)
 }
 
-pub fn orphaned_worktrees(
-    repo: &Path,
-    root: &Path,
-    known: &[PathBuf],
-) -> Result<Vec<WorktreeInfo>> {
-    let repo_dir = canonical(&root.join(repo_name(repo)?));
-    let known: Vec<PathBuf> = known.iter().map(|path| canonical(path)).collect();
-    Ok(list_worktrees(repo)?
-        .into_iter()
-        .skip(1)
-        .filter(|info| {
-            let path = canonical(&info.path);
-            path.starts_with(&repo_dir) && !known.contains(&path)
-        })
-        .collect())
-}
-
-pub fn stale_branches(repo: &Path, in_use: &[String]) -> Result<Vec<String>> {
-    let default = default_branch(repo);
-    let merged = git(
-        repo,
-        &[
-            "branch",
-            "--merged",
-            &format!("origin/{default}"),
-            "--format=%(refname:short)",
-        ],
-    )?;
-    let gone = git(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short) %(upstream:track)",
-            "refs/heads",
-        ],
-    )?;
-    let gone = gone
-        .lines()
-        .filter(|line| line.ends_with("[gone]"))
-        .filter_map(|line| line.split(' ').next());
-    let mut stale: Vec<String> = Vec::new();
-    for name in merged.lines().chain(gone) {
-        let excluded = name == default || in_use.iter().any(|used| used == name);
-        if !excluded && !stale.iter().any(|seen| seen == name) {
-            stale.push(name.to_string());
-        }
-    }
-    Ok(stale)
-}
-
 pub fn setup_script(worktree: &Path) -> Option<PathBuf> {
     let script = worktree.join(".rcs/setup.sh");
     script.is_file().then_some(script)
@@ -604,40 +554,6 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(list_worktrees(&f.repo).unwrap().len(), 1);
         assert_eq!(run(&f.repo, &["branch", "--list", "feat/1-cart"]), "");
-    }
-
-    #[test]
-    fn lists_only_unknown_worktrees_under_root() {
-        let f = fixture();
-        let known = f.root.join("shop/known");
-        let orphan = f.root.join("shop/orphan");
-        let elsewhere = f.root.join("elsewhere");
-        create_feature_worktree(&f.repo, "known", &known).unwrap();
-        create_feature_worktree(&f.repo, "orphan", &orphan).unwrap();
-        create_feature_worktree(&f.repo, "elsewhere", &elsewhere).unwrap();
-        let found = orphaned_worktrees(&f.repo, &f.root, &[known]).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].path, orphan);
-        assert_eq!(found[0].branch.as_deref(), Some("orphan"));
-        assert_eq!(list_worktrees(&f.repo).unwrap().len(), 4);
-    }
-
-    #[test]
-    fn lists_merged_and_gone_branches_but_not_default_or_in_use() {
-        let f = fixture();
-        run(&f.repo, &["branch", "merged"]);
-        run(&f.repo, &["branch", "in-use"]);
-        run(&f.repo, &["checkout", "-b", "gone"]);
-        commit(&f.repo, "g.txt");
-        run(&f.repo, &["push", "-u", "origin", "gone"]);
-        run(&f.repo, &["checkout", "-b", "open"]);
-        commit(&f.repo, "o.txt");
-        run(&f.repo, &["checkout", "main"]);
-        run(&f.origin, &["branch", "-D", "gone"]);
-        run(&f.repo, &["fetch", "--prune", "origin"]);
-        let mut found = stale_branches(&f.repo, &["in-use".to_string()]).unwrap();
-        found.sort();
-        assert_eq!(found, ["gone", "merged"]);
     }
 
     #[test]

@@ -1,8 +1,11 @@
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt as _;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use anyhow::{Context as _, Result};
 use async_process::{Child, Command};
 
 pub const KILL_DELAY: Duration = Duration::from_millis(100);
@@ -71,6 +74,40 @@ pub fn terminate_group_later(group: libc::pid_t) {
     });
 }
 
+pub fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<Option<Output>> {
+    let deadline = Instant::now() + timeout;
+    let stdout = read_in_background(child.stdout.take().context("stdout is not piped")?);
+    let stderr = read_in_background(child.stderr.take().context("stderr is not piped")?);
+    let Ok(stdout) = stdout.recv_timeout(timeout) else {
+        return Ok(None);
+    };
+    let stdout = stdout?;
+    let status = child.wait()?;
+    let stderr = stderr
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    Ok(Some(Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+fn read_in_background(mut pipe: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = pipe.read_to_end(&mut output).map(|_| output);
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
 #[cfg(test)]
 mod tests {
     use futures::io::BufReader;
@@ -128,5 +165,23 @@ mod tests {
         futures::executor::block_on(process.terminate());
 
         assert_ne!(unsafe { libc::kill(sleeper, 0) }, 0, "{sleeper} is alive");
+    }
+
+    #[test]
+    fn waiting_does_not_hang_on_stderr_held_open_by_a_leftover_process() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "(sleep 5 >/dev/null &); echo done"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+
+        let output = wait_with_timeout(&mut child, Duration::from_millis(200))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(output.stdout, b"done\n");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

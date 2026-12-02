@@ -2,18 +2,17 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, px,
+    AnyElement, App, AppContext as _, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px,
 };
 
-use crate::worktree::WorktreeInfo;
+use crate::cleanup::{CleanupItem, CleanupReport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveChoice {
@@ -200,145 +199,48 @@ pub fn open_delete_dialog(
 
 pub fn open_cleanup_dialog(
     workspace_name: String,
-    worktrees: Vec<WorktreeInfo>,
-    branches: Vec<String>,
+    report: CleanupReport,
     window: &mut Window,
     cx: &mut App,
-    on_ok: impl Fn(Vec<WorktreeInfo>, Vec<String>, &mut Window, &mut App) + 'static,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
 ) {
-    let list = cx.new(|_| CleanupList::new(worktrees, branches));
     let on_ok = Rc::new(on_ok);
-    window.open_dialog(cx, move |dialog, _, _| {
-        let list_for_ok = list.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
         let on_ok = on_ok.clone();
         dialog
             .title(format!("Clean up {workspace_name}"))
             .w(px(560.))
-            .child(list.clone())
+            .child(cleanup_list(&report, cx))
             .footer(cancel_ok_footer(
-                Button::new("remove").label("Remove checked").danger(),
+                Button::new("remove").label("Remove").danger(),
             ))
             .on_ok(move |_, window, cx| {
-                let (worktrees, branches) = list_for_ok.read(cx).checked();
-                on_ok(worktrees, branches, window, cx);
+                on_ok(window, cx);
                 true
             })
     });
 }
 
-struct CleanupList {
-    worktrees: Vec<(WorktreeInfo, bool)>,
-    branches: Vec<(String, bool)>,
-}
-
-impl CleanupList {
-    fn new(worktrees: Vec<WorktreeInfo>, branches: Vec<String>) -> Self {
-        Self {
-            worktrees: worktrees.into_iter().map(|w| (w, false)).collect(),
-            branches: branches.into_iter().map(|b| (b, false)).collect(),
-        }
-    }
-
-    fn checked(&self) -> (Vec<WorktreeInfo>, Vec<String>) {
-        let worktrees = self
-            .worktrees
-            .iter()
-            .filter(|(_, checked)| *checked)
-            .map(|(w, _)| w.clone())
-            .collect();
-        let branches = self
-            .branches
-            .iter()
-            .filter(|(_, checked)| *checked)
-            .map(|(b, _)| b.clone())
-            .collect();
-        (worktrees, branches)
-    }
-}
-
-fn worktree_label(worktree: &WorktreeInfo) -> String {
-    match &worktree.branch {
-        Some(branch) => format!("{} ({branch})", worktree.path.display()),
-        None => worktree.path.display().to_string(),
-    }
-}
-
-impl Render for CleanupList {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let heading = |text: &'static str, cx: &App| {
-            div()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
-        };
-        let worktrees = self
-            .worktrees
-            .iter()
-            .enumerate()
-            .map(|(ix, (worktree, checked))| {
-                Checkbox::new(("worktree", ix))
-                    .label(worktree_label(worktree))
-                    .checked(*checked)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.worktrees[ix].1 = *checked;
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
-        let branches = self
-            .branches
-            .iter()
-            .enumerate()
-            .map(|(ix, (branch, checked))| {
-                Checkbox::new(("branch", ix))
-                    .label(branch.clone())
-                    .checked(*checked)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.branches[ix].1 = *checked;
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
+fn cleanup_list(report: &CleanupReport, cx: &App) -> impl IntoElement {
+    let section = |heading: &'static str, items: &[CleanupItem]| {
         v_flex()
-            .id("cleanup-list")
-            .gap_3()
-            .max_h(px(400.))
-            .overflow_y_scroll()
-            .when(!worktrees.is_empty(), |this| {
-                this.child(heading("Orphaned worktrees", cx))
-                    .child(v_flex().gap_2().children(worktrees))
-            })
-            .when(!branches.is_empty(), |this| {
-                this.child(heading("Stale branches", cx))
-                    .child(v_flex().gap_2().children(branches))
-            })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-
-    #[test]
-    fn cleanup_list_returns_only_checked_entries() {
-        let wt = |name: &str| WorktreeInfo {
-            path: PathBuf::from(format!("/wt/{name}")),
-            branch: Some(format!("feat/{name}")),
-            head: "abc".to_string(),
-        };
-        let mut list = CleanupList::new(
-            vec![wt("a"), wt("b")],
-            vec!["old".to_string(), "older".to_string()],
-        );
-        list.worktrees[1].1 = true;
-        list.branches[0].1 = true;
-
-        let (worktrees, branches) = list.checked();
-
-        assert_eq!(worktrees, vec![wt("b")]);
-        assert_eq!(branches, vec!["old".to_string()]);
-    }
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(heading),
+            )
+            .children(items.iter().map(|item| div().text_sm().child(item.label())))
+    };
+    v_flex()
+        .id("cleanup-list")
+        .gap_3()
+        .max_h(px(400.))
+        .overflow_y_scroll()
+        .child(section("Will remove", &report.removed))
+        .when(!report.kept.is_empty(), |this| {
+            this.child(section("Kept", &report.kept))
+        })
 }
