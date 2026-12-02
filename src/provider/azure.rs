@@ -103,6 +103,15 @@ enum PrStatus {
     All,
 }
 
+#[derive(Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum MergeStatus {
+    Conflicts,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Deserialize)]
 struct Reviewer {
     #[serde(rename = "displayName")]
@@ -127,6 +136,9 @@ struct PullRequestJson {
     source_ref_name: String,
     target_ref_name: String,
     status: PrStatus,
+    #[serde(default)]
+    merge_status: MergeStatus,
+    fork_source: Option<Value>,
     #[serde(default)]
     is_draft: bool,
     #[serde(default)]
@@ -427,6 +439,8 @@ fn to_merge_request(pr: PullRequestJson) -> MergeRequest {
             "{}/pullrequest/{}",
             pr.repository.web_url, pr.pull_request_id
         ),
+        has_conflicts: pr.merge_status == MergeStatus::Conflicts,
+        from_fork: pr.fork_source.is_some(),
     }
 }
 
@@ -1010,6 +1024,44 @@ mod tests {
     #[test]
     fn the_open_filters_list_every_active_pull_request() {
         assert_eq!(open_filters(), ["--status", "active"]);
+    }
+
+    #[test]
+    fn a_pull_request_with_merge_conflicts_is_flagged() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert!(prs[0].has_conflicts);
+    }
+
+    #[test]
+    fn a_pull_request_with_a_clean_merge_has_no_conflicts() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert!(!prs[1].has_conflicts);
+    }
+
+    #[test]
+    fn a_pull_request_from_a_fork_is_flagged() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert!(prs[0].from_fork);
+        assert!(!prs[1].from_fork);
+    }
+
+    #[test]
+    fn a_queued_merge_status_has_no_conflicts() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert_eq!(prs[2].number, 40);
+        assert!(!prs[2].has_conflicts);
+    }
+
+    #[test]
+    fn a_pull_request_without_a_merge_status_has_no_conflicts() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert_eq!(prs[3].number, 39);
+        assert!(!prs[3].has_conflicts);
     }
 
     #[test]

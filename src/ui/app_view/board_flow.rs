@@ -1,7 +1,10 @@
 use anyhow::Result;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::{AppContext as _, Context, Window};
 
 use super::AppView;
+use crate::agents::hub::TaskAgentStatus;
 use crate::model::{Selection, Task, TaskId, TaskKind, View, WorkspaceId};
 use crate::provider::{self, BoardMove, Issue, MergeRequest, ReviewThread};
 use crate::ui::dialogs::{self, TextPrompt};
@@ -102,6 +105,83 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let prompt = provider::task_prompt_for_threads(&mr, &threads);
+        self.prompt_on_branch(workspace, mr, prompt, window, cx);
+    }
+
+    pub(super) fn resolve_conflicts(
+        &mut self,
+        workspace: WorkspaceId,
+        mr: MergeRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = match provider::resolve_conflicts_prompt(&mr) {
+            Ok(prompt) => prompt,
+            Err(err) => {
+                notify_error(format!("{err:#}"), window, cx);
+                return;
+            }
+        };
+        if let Some(task) = state::task_for_branch(&self.state, workspace, &mr.source_branch)
+            && self.agent_running(task, &mr.source_branch, window, cx)
+        {
+            return;
+        }
+        self.prompt_on_branch(workspace, mr, prompt, window, cx);
+    }
+
+    pub(super) fn resolve_local_conflicts(
+        &mut self,
+        workspace: WorkspaceId,
+        task: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(branch) = state::find_task(&self.state, task).map(|(_, target)| {
+            target
+                .branch
+                .clone()
+                .unwrap_or_else(|| target.title.clone())
+        }) else {
+            return;
+        };
+        if self.agent_running(task, &branch, window, cx) {
+            return;
+        }
+        let prompt = provider::resolve_local_conflicts_prompt();
+        self.prompt_new_thread(workspace, task, prompt, window, cx);
+    }
+
+    fn agent_running(
+        &self,
+        task: TaskId,
+        branch: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .hub
+            .read(cx)
+            .task_status(task, cx)
+            .is_some_and(TaskAgentStatus::is_active)
+        {
+            return false;
+        }
+        window.push_notification(
+            Notification::info(format!("An agent is already working on {branch}")),
+            cx,
+        );
+        true
+    }
+
+    fn prompt_on_branch(
+        &mut self,
+        workspace: WorkspaceId,
+        mr: MergeRequest,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(task) = state::task_for_branch(&self.state, workspace, &mr.source_branch) {
             self.prompt_new_thread(workspace, task, prompt, window, cx);
             return;

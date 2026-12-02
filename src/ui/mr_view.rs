@@ -35,6 +35,7 @@ pub enum MrEvent {
         open: Vec<MergeRequest>,
     },
     Review(MergeRequest),
+    ResolveConflicts(MergeRequest),
 }
 
 pub struct MergeRequestsView {
@@ -71,9 +72,16 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 fn mr_summary(mr: &MergeRequest) -> String {
     let mut parts = vec![format!("#{}", mr.number), mr.author.clone()];
     parts.extend(pipeline_label(mr.pipeline).map(str::to_string));
+    if mr.has_conflicts {
+        parts.push("conflicts".to_string());
+    }
     parts.push(format!("{} unresolved", mr.unresolved_threads));
     parts.push(plural(mr.approved_by.len(), "approval", "approvals"));
     parts.join(" \u{b7} ")
+}
+
+fn can_resolve_conflicts(mr: &MergeRequest) -> bool {
+    mr.has_conflicts && !mr.from_fork
 }
 
 fn pane_side(side: DiffSide) -> PaneSide {
@@ -324,7 +332,14 @@ impl MergeRequestsView {
                             ),
                         )
                     })
-                    .child(h_flex().child(self.review_button(("review", number), mr, cx))),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(self.review_button(("review", number), mr, cx))
+                            .when(can_resolve_conflicts(mr), |this| {
+                                this.child(self.resolve_button(("resolve", number), mr, cx))
+                            }),
+                    ),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.select(number, window, cx)))
             .into_any_element()
@@ -384,6 +399,22 @@ impl MergeRequestsView {
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(MrEvent::Review(mr.clone()))))
     }
 
+    fn resolve_button(
+        &self,
+        id: impl Into<ElementId>,
+        mr: &MergeRequest,
+        cx: &Context<Self>,
+    ) -> Button {
+        let mr = mr.clone();
+        Button::new(id)
+            .label("Resolve conflicts")
+            .small()
+            .outline()
+            .on_click(
+                cx.listener(move |_, _, _, cx| cx.emit(MrEvent::ResolveConflicts(mr.clone()))),
+            )
+    }
+
     fn render_detail(&self, cx: &Context<Self>) -> AnyElement {
         let Some(mr) = self.selected_mr() else {
             return task_view::placeholder("Select a merge request", cx);
@@ -408,6 +439,9 @@ impl MergeRequestsView {
                             .truncate()
                             .child(mr.title.clone()),
                     )
+                    .when(can_resolve_conflicts(mr), |this| {
+                        this.child(self.resolve_button("resolve-selected", mr, cx))
+                    })
                     .child(self.review_button("review-selected", mr, cx)),
             )
             .child(
@@ -540,6 +574,8 @@ mod tests {
             approved_by: vec!["bob".to_string()],
             unresolved_threads: 2,
             url: String::new(),
+            has_conflicts: false,
+            from_fork: false,
         }
     }
 
@@ -605,5 +641,35 @@ mod tests {
             mr_summary(&mr),
             "#12 \u{b7} alice \u{b7} 2 unresolved \u{b7} 0 approvals"
         );
+    }
+
+    #[test]
+    fn the_summary_names_conflicts_after_the_pipeline() {
+        let mr = MergeRequest {
+            has_conflicts: true,
+            from_fork: false,
+            ..merge_request()
+        };
+
+        assert_eq!(
+            mr_summary(&mr),
+            "#12 \u{b7} alice \u{b7} pipeline passed \u{b7} conflicts \u{b7} 2 unresolved \u{b7} 1 approval"
+        );
+    }
+
+    #[test]
+    fn only_a_conflicted_merge_request_from_the_same_repo_can_resolve_conflicts() {
+        let conflicted = MergeRequest {
+            has_conflicts: true,
+            ..merge_request()
+        };
+        let fork = MergeRequest {
+            from_fork: true,
+            ..conflicted.clone()
+        };
+
+        assert!(can_resolve_conflicts(&conflicted));
+        assert!(!can_resolve_conflicts(&fork));
+        assert!(!can_resolve_conflicts(&merge_request()));
     }
 }

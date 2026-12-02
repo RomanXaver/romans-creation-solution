@@ -11,6 +11,8 @@
           "isDraft": false,
           "headRefName": "o1/add-latest-pre-release-and-pin-flags-to-gh-extension-upgrade/nysoxynolqlo",
           "baseRefName": "trunk",
+          "mergeable": "CONFLICTING",
+          "isCrossRepository": true,
           "author": {
             "login": "user2"
           },
@@ -95,6 +97,8 @@
           "isDraft": false,
           "headRefName": "fix/13804-gh-issue-create-errors-after-successful",
           "baseRefName": "trunk",
+          "mergeable": "MERGEABLE",
+          "isCrossRepository": false,
           "author": {
             "login": "user5"
           },
@@ -136,6 +140,7 @@
           "isDraft": false,
           "headRefName": "copilot/add-file-version-copyright-info",
           "baseRefName": "trunk",
+          "isCrossRepository": false,
           "author": {
             "login": "user6"
           },
@@ -189,6 +194,71 @@
               }
             ]
           }
+        },
+        {
+          "number": 13400,
+          "title": "Pin a mergeable state of unknown",
+          "body": "Description of PR 13506.",
+          "url": "https://github.com/cli/cli/pull/13400",
+          "state": "OPEN",
+          "isDraft": false,
+          "headRefName": "fix/unknown-mergeable",
+          "baseRefName": "trunk",
+          "isCrossRepository": false,
+          "author": {
+            "login": "user6"
+          },
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": null
+                }
+              }
+            ]
+          },
+          "latestReviews": {
+            "nodes": [
+              {
+                "state": "COMMENTED",
+                "author": {
+                  "login": "user3"
+                }
+              },
+              {
+                "state": "CHANGES_REQUESTED",
+                "author": {
+                  "login": "user7"
+                }
+              }
+            ]
+          },
+          "reviewThreads": {
+            "nodes": [
+              {
+                "isResolved": true
+              },
+              {
+                "isResolved": true
+              },
+              {
+                "isResolved": true
+              },
+              {
+                "isResolved": false
+              },
+              {
+                "isResolved": false
+              },
+              {
+                "isResolved": false
+              },
+              {
+                "isResolved": false
+              }
+            ]
+          },
+          "mergeable": "UNKNOWN"
         }
       ]
     }

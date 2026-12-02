@@ -12,7 +12,8 @@ use crate::provider::{
     origin, owned, parse_remote, verdict_outcome,
 };
 
-const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft
+const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft conflicts
+  sourceProjectId targetProjectId
   sourceBranch targetBranch author { username } headPipeline { status }
   approvedBy { nodes { username } } resolvableDiscussionsCount resolvedDiscussionsCount }"#;
 
@@ -233,6 +234,10 @@ struct MrNode {
     web_url: String,
     state: MrStateJson,
     draft: bool,
+    #[serde(default)]
+    conflicts: bool,
+    source_project_id: Option<u64>,
+    target_project_id: Option<u64>,
     source_branch: String,
     target_branch: String,
     author: User,
@@ -406,6 +411,11 @@ fn to_merge_request(node: MrNode) -> Result<MergeRequest> {
             .resolvable_discussions_count
             .saturating_sub(node.resolved_discussions_count),
         url: node.web_url,
+        has_conflicts: node.conflicts,
+        from_fork: matches!(
+            (node.source_project_id, node.target_project_id),
+            (Some(source), Some(target)) if source != target
+        ),
     })
 }
 
@@ -1003,6 +1013,42 @@ mod tests {
         assert_eq!(mrs[0].approved_by, ["bob"]);
         assert_eq!(mrs[0].source_branch, "feat/20-cart-totals");
         assert_eq!(mrs[0].state, MrState::Open);
+    }
+
+    #[test]
+    fn a_merge_request_with_conflicts_is_flagged() {
+        let mrs = parse_merge_requests(&fixture("mrs.json")).unwrap();
+
+        assert!(mrs[0].has_conflicts);
+    }
+
+    #[test]
+    fn a_clean_merge_request_has_no_conflicts() {
+        let mrs = parse_merge_requests(&fixture("mrs.json")).unwrap();
+
+        assert!(!mrs[1].has_conflicts);
+    }
+
+    #[test]
+    fn a_merge_request_without_a_conflicts_field_has_no_conflicts() {
+        let mrs = parse_merge_requests(&fixture("mrs.json")).unwrap();
+
+        assert!(!mrs[2].has_conflicts);
+    }
+
+    #[test]
+    fn a_merge_request_from_another_project_is_flagged_as_from_a_fork() {
+        let mrs = parse_merge_requests(&fixture("mrs.json")).unwrap();
+
+        assert!(mrs[0].from_fork);
+        assert!(!mrs[1].from_fork);
+    }
+
+    #[test]
+    fn a_merge_request_without_project_ids_is_not_from_a_fork() {
+        let mrs = parse_merge_requests(&fixture("mrs.json")).unwrap();
+
+        assert!(!mrs[2].from_fork);
     }
 
     #[test]

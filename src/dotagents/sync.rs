@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::git::Repo;
-use crate::git::parse::Change;
+use crate::git::parse::FileStatus;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -51,10 +51,7 @@ fn rebase_onto_upstream(repo: &Repo) -> Result<()> {
 }
 
 fn has_unmerged(repo: &Repo) -> Result<bool> {
-    Ok(repo
-        .status()?
-        .iter()
-        .any(|file| file.staged == Change::Conflicted || file.unstaged == Change::Conflicted))
+    Ok(repo.status()?.iter().any(FileStatus::is_conflicted))
 }
 
 fn commit_memory(repo: &Repo) -> Result<bool> {

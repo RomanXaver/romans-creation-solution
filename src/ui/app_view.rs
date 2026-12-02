@@ -37,7 +37,7 @@ use crate::ui::agent_view::AgentView;
 use crate::ui::board_view::{BoardEvent, BoardView};
 use crate::ui::dialogs::{self, ArchiveChoice};
 use crate::ui::editor_view::{EditorView, KeptEdits};
-use crate::ui::git_view::GitView;
+use crate::ui::git_view::{GitEvent, GitView};
 use crate::ui::inbox_view::{InboxEvent, InboxView};
 use crate::ui::mr_view::{MergeRequestsView, MrEvent};
 use crate::ui::settings_view::{SettingsEvent, SettingsView};
@@ -466,6 +466,9 @@ impl AppView {
                     this.offer_merged_cleanup(workspace, merged, open, window, cx)
                 }
                 MrEvent::Review(mr) => this.start_review_task(workspace, mr.clone(), window, cx),
+                MrEvent::ResolveConflicts(mr) => {
+                    this.resolve_conflicts(workspace, mr.clone(), window, cx)
+                }
             },
         )
         .detach();
@@ -518,18 +521,28 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<GitView>> {
-        let (_, task) = state::selected_task(&self.state)?;
+        let (workspace, task) = state::selected_task(&self.state)?;
         if task.view != View::Git {
             return None;
         }
-        let (task, worktree) = (task.id, task.worktree.clone());
+        let (workspace, task, worktree) = (workspace.id, task.id, task.worktree.clone());
+        if let Some(git) = self.gits.get(&task) {
+            return Some(git.clone());
+        }
         let hub = self.hub.clone();
-        Some(
-            self.gits
-                .entry(task)
-                .or_insert_with(|| cx.new(|cx| GitView::new(worktree, task, hub, window, cx)))
-                .clone(),
+        let git = cx.new(|cx| GitView::new(worktree, task, hub, window, cx));
+        cx.subscribe_in(
+            &git,
+            window,
+            move |this, _, event, window, cx| match event {
+                GitEvent::ResolveConflicts => {
+                    this.resolve_local_conflicts(workspace, task, window, cx)
+                }
+            },
         )
+        .detach();
+        self.gits.insert(task, git.clone());
+        Some(git)
     }
 
     fn selected_editor(

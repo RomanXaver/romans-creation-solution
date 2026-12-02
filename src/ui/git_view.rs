@@ -3,11 +3,13 @@ mod panels;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::diff::DiffSide;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable,
+    Action, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
     Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, px,
 };
@@ -28,6 +30,11 @@ use crate::ui::diff_pane::DiffPane;
 
 const LOG_LIMIT: usize = 200;
 const RENAME_NOTICE: &str = "Line staging is not supported for renamed files; press space in Files";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitEvent {
+    ResolveConflicts,
+}
 
 #[derive(Default)]
 struct Snapshot {
@@ -929,6 +936,8 @@ impl GitView {
     }
 }
 
+impl EventEmitter<GitEvent> for GitView {}
+
 impl Focusable for GitView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -960,10 +969,25 @@ impl Render for GitView {
             .flex_none()
             .h_8()
             .px_3()
+            .gap_2()
             .border_b_1()
             .border_color(cx.theme().border)
             .text_sm()
-            .child(div().truncate().child(self.diff_title()));
+            .child(div().flex_1().min_w_0().truncate().child(self.diff_title()))
+            .when(
+                self.data.files.iter().any(FileStatus::is_conflicted),
+                |this| {
+                    this.child(
+                        Button::new("resolve-conflicts")
+                            .label("Resolve conflicts")
+                            .small()
+                            .outline()
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(GitEvent::ResolveConflicts)),
+                            ),
+                    )
+                },
+            );
         let root = h_flex()
             .key_context("GitView")
             .track_focus(&self.focus_handle)

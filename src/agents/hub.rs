@@ -24,6 +24,12 @@ pub enum TaskAgentStatus {
     Done,
 }
 
+impl TaskAgentStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Working | Self::WaitingForYou)
+    }
+}
+
 pub fn turn_ended(before: Option<TaskAgentStatus>, after: Option<TaskAgentStatus>) -> bool {
     before == Some(TaskAgentStatus::Working) && after != Some(TaskAgentStatus::Working)
 }
@@ -594,6 +600,13 @@ mod tests {
                 "{before:?} -> {after:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_agent_that_works_or_waits_for_you_is_active() {
+        assert!(TaskAgentStatus::Working.is_active());
+        assert!(TaskAgentStatus::WaitingForYou.is_active());
+        assert!(!TaskAgentStatus::Done.is_active());
     }
 
     fn queued(task: TaskId) -> ThreadRecord {
