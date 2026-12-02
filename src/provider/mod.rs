@@ -844,4 +844,24 @@ mod tests {
         assert_eq!(civil_date(11_016), "2000-02-29");
         assert_eq!(civil_date(20_000), "2024-10-04");
     }
+
+    #[test]
+    fn closing_issue_reads_closes_fixes_and_resolves() {
+        assert_eq!(closing_issue("Closes #12"), Some(12));
+        assert_eq!(closing_issue("fixes #12"), Some(12));
+        assert_eq!(closing_issue("Resolves: #12"), Some(12));
+        assert_eq!(closing_issue("RESOLVED #12"), Some(12));
+        assert_eq!(
+            closing_issue("Adds a button\n\nCloses #12\n\nThanks"),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn closing_issue_ignores_bodies_without_a_same_repo_reference() {
+        assert_eq!(closing_issue(""), None);
+        assert_eq!(closing_issue("Related to #12"), None);
+        assert_eq!(closing_issue("Closes other/repo#12"), None);
+        assert_eq!(closing_issue("Closes #"), None);
+    }
 }
