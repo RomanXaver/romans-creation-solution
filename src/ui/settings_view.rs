@@ -253,8 +253,12 @@ impl SettingsView {
             .as_ref()
             .map(|file| file.text.to_string())
             .unwrap_or_default();
-        self.skill_input
-            .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+        self.skill_input.update(cx, |input, cx| {
+            if input.value() == text {
+                return;
+            }
+            input.set_value(text.clone(), window, cx);
+        });
         self.skill_saved = text;
         self.open_skill = file.map(|file| file.path);
     }
