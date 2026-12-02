@@ -980,7 +980,6 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let range = Pane::FileTree.size_range();
         h_flex()
             .key_context("EditorView")
             .track_focus(&self.focus_handle)
@@ -989,18 +988,8 @@ impl Render for EditorView {
             .size_full()
             .child(
                 h_resizable("editor-layout")
-                    .on_resize(|state, _, cx| {
-                        if let Some(size) = panes::group_size(state.read(cx).sizes(), 0) {
-                            panes::set_size(Pane::FileTree, px(size), cx);
-                        }
-                    })
-                    .child(
-                        resizable_panel()
-                            .size(panes::size(Pane::FileTree, cx))
-                            .size_range(px(range.start)..px(range.end))
-                            .fixed()
-                            .child(self.render_tree(cx)),
-                    )
+                    .on_resize(panes::save_on_resize(Pane::FileTree, 0))
+                    .child(panes::saved_panel(Pane::FileTree, cx).child(self.render_tree(cx)))
                     .child(
                         resizable_panel().child(
                             v_flex()

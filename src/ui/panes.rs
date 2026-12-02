@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use gpui_kit::{App, Global, Pixels, px};
+use gpui_kit::component::{ResizablePanel, ResizableState, resizable_panel};
+use gpui_kit::{App, Entity, Global, Pixels, Window, px};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -61,9 +62,12 @@ impl Pane {
 
 pub fn saved_size(sizes: &BTreeMap<String, f32>, pane: Pane) -> f32 {
     let range = pane.size_range();
-    sizes.get(pane.key()).map_or(pane.default_size(), |size| {
-        size.clamp(range.start, range.end)
-    })
+    sizes
+        .get(pane.key())
+        .filter(|size| size.is_finite())
+        .map_or(pane.default_size(), |size| {
+            size.clamp(range.start, range.end)
+        })
 }
 
 #[derive(Default)]
@@ -82,9 +86,32 @@ pub fn group_size(sizes: &[Pixels], ix: usize) -> Option<f32> {
 }
 
 pub fn set_size(pane: Pane, size: Pixels, cx: &mut App) {
+    let size = size.as_f32();
+    if !size.is_finite() {
+        return;
+    }
     cx.default_global::<PaneSizes>()
         .0
-        .insert(pane.key().to_string(), size.as_f32());
+        .insert(pane.key().to_string(), size);
+}
+
+pub fn saved_panel(pane: Pane, cx: &App) -> ResizablePanel {
+    let range = pane.size_range();
+    resizable_panel()
+        .size(size(pane, cx))
+        .size_range(px(range.start)..px(range.end))
+        .fixed()
+}
+
+pub fn save_on_resize(
+    pane: Pane,
+    ix: usize,
+) -> impl Fn(&Entity<ResizableState>, &mut Window, &mut App) + 'static {
+    move |state, _, cx| {
+        if let Some(size) = group_size(state.read(cx).sizes(), ix) {
+            set_size(pane, px(size), cx);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +151,33 @@ mod tests {
 
         assert_eq!(group_size(&sizes, 1), Some(512.0));
         assert_eq!(group_size(&sizes, 3), None);
+    }
+
+    #[test]
+    fn a_non_finite_saved_size_falls_back_to_the_default() {
+        let nan = BTreeMap::from([(Pane::Sidebar.key().to_string(), f32::NAN)]);
+        let infinite = BTreeMap::from([(Pane::Sidebar.key().to_string(), f32::INFINITY)]);
+
+        assert_eq!(
+            saved_size(&nan, Pane::Sidebar),
+            Pane::Sidebar.default_size()
+        );
+        assert_eq!(
+            saved_size(&infinite, Pane::Sidebar),
+            Pane::Sidebar.default_size()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_non_finite_resize_is_not_saved(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            set_size(Pane::Sidebar, px(300.), cx);
+            set_size(Pane::Sidebar, px(f32::NAN), cx);
+
+            assert_eq!(
+                cx.global::<PaneSizes>().0.get(Pane::Sidebar.key()),
+                Some(&300.0)
+            );
+        });
     }
 }

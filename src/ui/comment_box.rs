@@ -3,8 +3,10 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window,
+    Styled as _, Subscription, Task, Window,
 };
+
+pub const COMMENT_PLACEHOLDER: &str = "Add a comment (Markdown, Cmd+Enter to post)";
 
 pub enum CommentBoxEvent {
     Submit(String),
@@ -43,6 +45,10 @@ impl CommentBox {
         cx.notify();
     }
 
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -56,6 +62,24 @@ impl CommentBox {
             cx.emit(CommentBoxEvent::Submit(body));
         }
     }
+}
+
+pub fn post_comment<V: 'static>(
+    comment_box: Entity<CommentBox>,
+    post: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    done: impl FnOnce(&mut V, anyhow::Result<()>, &mut Window, &mut Context<V>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Task<()> {
+    comment_box.update(cx, |comment_box, cx| comment_box.set_posting(true, cx));
+    let posting = cx.background_spawn(async move { post() });
+    cx.spawn_in(window, async move |this, cx| {
+        let result = posting.await;
+        let _ = this.update_in(cx, |this, window, cx| {
+            comment_box.update(cx, |comment_box, cx| comment_box.set_posting(false, cx));
+            done(this, result, window, cx);
+        });
+    })
 }
 
 fn comment_body(text: &str) -> Option<String> {

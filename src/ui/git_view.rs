@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
-    Styled as _, Subscription, Task, UniformListScrollHandle, Window, div, px,
+    Styled as _, Subscription, Task, UniformListScrollHandle, Window, div,
 };
 
 use self::panels::{GLOBAL_HINT, PANELS, Panel, PanelView, render_panel};
@@ -995,19 +995,11 @@ impl Render for GitView {
             .key_context("GitView")
             .track_focus(&self.focus_handle)
             .size_full();
-        let range = Pane::GitPanel.size_range();
         wire_actions(root, cx).child(
             h_resizable("git-layout")
-                .on_resize(|state, _, cx| {
-                    if let Some(size) = panes::group_size(state.read(cx).sizes(), 0) {
-                        panes::set_size(Pane::GitPanel, px(size), cx);
-                    }
-                })
+                .on_resize(panes::save_on_resize(Pane::GitPanel, 0))
                 .child(
-                    resizable_panel()
-                        .size(panes::size(Pane::GitPanel, cx))
-                        .size_range(px(range.start)..px(range.end))
-                        .fixed()
+                    panes::saved_panel(Pane::GitPanel, cx)
                         .child(v_flex().size_full().children(panels).child(hint)),
                 )
                 .child(

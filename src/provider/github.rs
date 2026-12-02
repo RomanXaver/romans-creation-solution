@@ -67,7 +67,7 @@ const MERGED_LIMIT: u64 = 50;
 const BRANCH_SEARCH_LIMIT: u64 = 20;
 const OPEN_LIMIT: u64 = 100;
 const OPEN_FILTER: &str = "is:open";
-const CONVERSATION_LIMIT: u64 = 100;
+const CONVERSATION_PAGE_SIZE: u64 = 100;
 
 pub struct GitHub {
     pub repo: PathBuf,
@@ -705,12 +705,16 @@ pub fn comment_input(body: &str) -> Value {
 pub fn conversation_args(owner_repo: &str, number: u64) -> Vec<String> {
     owned(&[
         "api",
-        &format!("repos/{owner_repo}/issues/{number}/comments?per_page={CONVERSATION_LIMIT}"),
+        "--paginate",
+        &format!("repos/{owner_repo}/issues/{number}/comments?per_page={CONVERSATION_PAGE_SIZE}"),
     ])
 }
 
 pub fn parse_conversation(json: &str) -> Result<Vec<Comment>> {
-    let comments: Vec<IssueCommentJson> = serde_json::from_str(json).context("read gh output")?;
+    let mut comments = Vec::new();
+    for page in serde_json::Deserializer::from_str(json).into_iter::<Vec<IssueCommentJson>>() {
+        comments.extend(page.context("read gh output")?);
+    }
     Ok(comments
         .into_iter()
         .map(|comment| Comment {
@@ -1546,5 +1550,62 @@ mod tests {
             json!({ "threadId": "PRRT_kwDOA1", "body": BODY })
         );
         assert!(without_body(&args));
+    }
+
+    #[test]
+    fn line_comment_on_the_old_side_posts_left() {
+        let comment = DraftComment {
+            path: "src/cart.rs".to_string(),
+            line: 38,
+            old_line: None,
+            side: DiffSide::Old,
+            body: BODY.to_string(),
+        };
+
+        let input = line_comment_input(&comment, "abc123");
+
+        assert_eq!(input["side"], json!("LEFT"));
+        assert_eq!(input["line"], json!(38));
+    }
+
+    #[test]
+    fn thread_reply_keeps_the_body_out_of_the_query() {
+        let input = thread_reply_input("PRRT_kwDOA1", BODY);
+
+        assert!(!input["query"].as_str().unwrap().contains(BODY));
+        assert_eq!(input["variables"]["body"], json!(BODY));
+    }
+
+    #[test]
+    fn head_commit_reads_the_pr_head_oid() {
+        let args = head_commit_args(12);
+
+        assert_eq!(
+            args,
+            [
+                "pr",
+                "view",
+                "12",
+                "--json",
+                "headRefOid",
+                "--jq",
+                ".headRefOid"
+            ]
+        );
+    }
+
+    #[test]
+    fn conversation_reads_every_page() {
+        let args = conversation_args("acme/shop", 12);
+        let comments = parse_conversation(&fixture("pr_comments_pages.json")).unwrap();
+
+        assert!(args.iter().any(|arg| arg == "--paginate"));
+        assert_eq!(
+            comments
+                .iter()
+                .map(|comment| comment.author.as_str())
+                .collect::<Vec<_>>(),
+            ["bob", "alice", "carol"]
+        );
     }
 }

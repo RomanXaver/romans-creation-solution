@@ -506,21 +506,13 @@ impl Render for AgentView {
                 .child(div().flex_1().min_h_0().child(main))
                 .into_any_element(),
         };
-        let range = Pane::StagePanel.size_range();
         div().size_full().bg(cx.theme().background).child(
             h_resizable("agent-layout")
-                .on_resize(|state, _, cx| {
-                    if let Some(size) = panes::group_size(state.read(cx).sizes(), 1) {
-                        panes::set_size(Pane::StagePanel, px(size), cx);
-                    }
-                })
+                .on_resize(panes::save_on_resize(Pane::StagePanel, 1))
                 .child(resizable_panel().child(div().size_full().child(center)))
                 .child(
-                    resizable_panel()
+                    panes::saved_panel(Pane::StagePanel, cx)
                         .visible(self.task.kind != TaskKind::Main)
-                        .size(panes::size(Pane::StagePanel, cx))
-                        .size_range(px(range.start)..px(range.end))
-                        .fixed()
                         .child(div().size_full().p_4().child(self.stage_panel.clone())),
                 ),
         )

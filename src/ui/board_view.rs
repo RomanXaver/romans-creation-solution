@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::list::ListItem;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, h_flex, h_resizable, resizable_panel, v_flex,
@@ -10,13 +11,12 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    px,
 };
 
 use crate::paths;
 use crate::provider::{self, Board, Issue, IssueDetail, Label, cache, fill_label_colors};
 use crate::theme::black_or_white_on;
-use crate::ui::comment_box::{CommentBox, CommentBoxEvent};
+use crate::ui::comment_box::{self, COMMENT_PLACEHOLDER, CommentBox, CommentBoxEvent};
 use crate::ui::panes::{self, Pane};
 use crate::ui::{error_banner, muted, show_error};
 
@@ -65,8 +65,7 @@ impl BoardView {
                 cx.notify();
             });
         });
-        let comment_box =
-            cx.new(|cx| CommentBox::new("Add a comment (Markdown, Cmd+Enter to post)", window, cx));
+        let comment_box = cx.new(|cx| CommentBox::new(COMMENT_PLACEHOLDER, window, cx));
         let comment_subscription =
             cx.subscribe_in(&comment_box, window, |this, _, event, window, cx| {
                 let CommentBoxEvent::Submit(body) = event;
@@ -182,35 +181,28 @@ impl BoardView {
         let Some(id) = self.selected else {
             return;
         };
-        self.comment_box
-            .update(cx, |comment_box, cx| comment_box.set_posting(true, cx));
         let repo = self.repo_path.clone();
-        let post =
-            cx.background_spawn(
-                async move { provider::for_repo(&repo)?.comment_on_issue(id, &body) },
-            );
-        self.comment_task = cx.spawn_in(window, async move |this, cx| {
-            let result = post.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.comment_box
-                    .update(cx, |comment_box, cx| comment_box.set_posting(false, cx));
-                match result {
-                    Ok(()) => {
-                        if this.selected == Some(id) {
-                            this.comment_box
-                                .update(cx, |comment_box, cx| comment_box.clear(window, cx));
-                            this.load_detail(id, window, cx);
-                        }
+        self.comment_task = comment_box::post_comment(
+            self.comment_box.clone(),
+            move || provider::for_repo(&repo)?.comment_on_issue(id, &body),
+            move |this: &mut Self, result, window, cx| match result {
+                Ok(()) => {
+                    if this.selected == Some(id) {
+                        this.comment_box
+                            .update(cx, |comment_box, cx| comment_box.clear(window, cx));
+                        this.load_detail(id, window, cx);
                     }
-                    Err(err) => show_error(
-                        &mut this.error,
-                        format!("Could not comment on issue #{id}: {err:#}"),
-                        window,
-                        cx,
-                    ),
                 }
-            });
-        });
+                Err(err) => show_error(
+                    &mut this.error,
+                    format!("Could not comment on issue #{id}: {err:#}"),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
     }
 
     fn close_issue(&mut self) {
@@ -222,37 +214,35 @@ impl BoardView {
     fn render_card(&self, issue: &Issue, cx: &Context<Self>) -> AnyElement {
         let id = issue.id;
         let selected = self.selected == Some(id);
-        v_flex()
-            .id(("issue-card", id))
-            .p_2()
-            .gap_1()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(if selected {
-                cx.theme().ring
-            } else {
-                cx.theme().border
-            })
-            .bg(cx.theme().background)
-            .cursor_pointer()
-            .hover(|this| this.bg(cx.theme().accent))
+        ListItem::new(("issue-card", id))
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .selected(selected)
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("#{id}")),
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("#{id}")),
+                    )
+                    .child(div().text_sm().underline().child(issue.title.clone()))
+                    .children(label_chips(issue, cx))
+                    .when(!issue.assignees.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(issue.assignees.join(", ")),
+                        )
+                    }),
             )
-            .child(div().text_sm().underline().child(issue.title.clone()))
-            .children(label_chips(issue, cx))
-            .when(!issue.assignees.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .truncate()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(issue.assignees.join(", ")),
-                )
-            })
             .on_click(cx.listener(move |this, _, window, cx| this.open_issue(id, window, cx)))
             .into_any_element()
     }
@@ -296,9 +286,6 @@ impl BoardView {
                     .id(("board-column", index))
                     .flex_1()
                     .min_h_0()
-                    .px_2()
-                    .pb_2()
-                    .gap_2()
                     .overflow_y_scroll()
                     .children(cards),
             )
@@ -530,7 +517,6 @@ impl Render for BoardView {
         let panel = self
             .selected_issue()
             .map(|issue| self.render_panel(issue, cx));
-        let range = Pane::BoardPanel.size_range();
         v_flex()
             .track_focus(&self.focus_handle)
             .size_full()
@@ -541,21 +527,14 @@ impl Render for BoardView {
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("board-layout")
-                        .on_resize(|state, _, cx| {
-                            if let Some(size) = panes::group_size(state.read(cx).sizes(), 1) {
-                                panes::set_size(Pane::BoardPanel, px(size), cx);
-                            }
-                        })
+                        .on_resize(panes::save_on_resize(Pane::BoardPanel, 1))
                         .child(
                             resizable_panel()
                                 .child(h_flex().size_full().p_2().gap_2().children(columns)),
                         )
                         .child(
-                            resizable_panel()
+                            panes::saved_panel(Pane::BoardPanel, cx)
                                 .visible(panel.is_some())
-                                .size(panes::size(Pane::BoardPanel, cx))
-                                .size_range(px(range.start)..px(range.end))
-                                .fixed()
                                 .children(panel),
                         ),
                 ),

@@ -471,20 +471,9 @@ fn reopen(open: Option<OpenFile>) -> Option<OpenFile> {
 }
 
 fn list_and_detail(list: AnyElement, detail: AnyElement, cx: &App) -> AnyElement {
-    let range = Pane::SettingsList.size_range();
     h_resizable("settings-list-layout")
-        .on_resize(|state, _, cx| {
-            if let Some(size) = panes::group_size(state.read(cx).sizes(), 0) {
-                panes::set_size(Pane::SettingsList, px(size), cx);
-            }
-        })
-        .child(
-            resizable_panel()
-                .size(panes::size(Pane::SettingsList, cx))
-                .size_range(px(range.start)..px(range.end))
-                .fixed()
-                .child(div().size_full().child(list)),
-        )
+        .on_resize(panes::save_on_resize(Pane::SettingsList, 0))
+        .child(panes::saved_panel(Pane::SettingsList, cx).child(div().size_full().child(list)))
         .child(resizable_panel().child(div().size_full().p_4().child(detail)))
         .into_any_element()
 }
@@ -539,21 +528,10 @@ impl Render for SettingsView {
             self.section,
             Section::Appearance | Section::Rules | Section::Harnesses
         );
-        let range = Pane::SettingsNav.size_range();
         div().track_focus(&self.focus_handle).size_full().child(
             h_resizable("settings-layout")
-                .on_resize(|state, _, cx| {
-                    if let Some(size) = panes::group_size(state.read(cx).sizes(), 0) {
-                        panes::set_size(Pane::SettingsNav, px(size), cx);
-                    }
-                })
-                .child(
-                    resizable_panel()
-                        .size(panes::size(Pane::SettingsNav, cx))
-                        .size_range(px(range.start)..px(range.end))
-                        .fixed()
-                        .child(self.render_nav(cx)),
-                )
+                .on_resize(panes::save_on_resize(Pane::SettingsNav, 0))
+                .child(panes::saved_panel(Pane::SettingsNav, cx).child(self.render_nav(cx)))
                 .child(
                     resizable_panel().child(
                         div()

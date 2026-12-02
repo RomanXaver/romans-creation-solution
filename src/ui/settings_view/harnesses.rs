@@ -178,6 +178,8 @@ impl SettingsView {
         let (fix_link, fix_state) = (link.clone(), state.clone());
         h_flex()
             .gap_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
                 v_flex()
                     .flex_1()

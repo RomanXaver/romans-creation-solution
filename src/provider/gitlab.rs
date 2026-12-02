@@ -1614,4 +1614,36 @@ mod tests {
         assert_eq!(input, json!({ "body": BODY }));
         assert!(without_body(&args));
     }
+
+    #[test]
+    fn line_comment_on_the_old_side_sets_only_old_line() {
+        let comment = DraftComment {
+            path: "src/a.rs".to_string(),
+            line: 5,
+            old_line: None,
+            side: DiffSide::Old,
+            body: BODY.to_string(),
+        };
+
+        let input = line_discussion_input(&refs(), &comment);
+
+        assert_eq!(input["position"]["old_line"], json!(5));
+        assert!(input["position"].get("new_line").is_none());
+    }
+
+    #[test]
+    fn line_comment_on_an_added_line_sets_only_new_line() {
+        let comment = DraftComment {
+            path: "src/a.rs".to_string(),
+            line: 6,
+            old_line: None,
+            side: DiffSide::New,
+            body: BODY.to_string(),
+        };
+
+        let input = line_discussion_input(&refs(), &comment);
+
+        assert_eq!(input["position"]["new_line"], json!(6));
+        assert!(input["position"].get("old_line").is_none());
+    }
 }

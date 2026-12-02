@@ -1187,7 +1187,6 @@ impl Render for AppView {
         let sidebar = sidebar::render_sidebar(&self.state, needs_you, &self.hub, &view, window, cx);
         self.probe_status_settings(cx);
         let status_bar = self.render_status_bar(cx);
-        let sidebar_range = Pane::Sidebar.size_range();
         v_flex()
             .id("rcs-app")
             .key_context("RcsApp")
@@ -1210,18 +1209,8 @@ impl Render for AppView {
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("app-layout")
-                        .on_resize(|state, _, cx| {
-                            if let Some(size) = panes::group_size(state.read(cx).sizes(), 0) {
-                                panes::set_size(Pane::Sidebar, px(size), cx);
-                            }
-                        })
-                        .child(
-                            resizable_panel()
-                                .size(panes::size(Pane::Sidebar, cx))
-                                .size_range(px(sidebar_range.start)..px(sidebar_range.end))
-                                .fixed()
-                                .child(sidebar),
-                        )
+                        .on_resize(panes::save_on_resize(Pane::Sidebar, 0))
+                        .child(panes::saved_panel(Pane::Sidebar, cx).child(sidebar))
                         .child(resizable_panel().child(div().size_full().child(content))),
                 ),
             )
