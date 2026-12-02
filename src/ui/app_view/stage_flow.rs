@@ -832,13 +832,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((repo_path, branch, issue)) =
+        let Some((repo_path, branch)) =
             state::find_task(&self.state, task).and_then(|(workspace, target)| {
-                Some((
-                    workspace.repo_path.clone(),
-                    target.branch.clone()?,
-                    target.issue,
-                ))
+                Some((workspace.repo_path.clone(), target.branch.clone()?))
             })
         else {
             return;
@@ -849,7 +845,7 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| match lookup.await {
             Ok(Some(mr)) => {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.mr_found(workspace, task, mr.number, issue, window, cx)
+                    this.mr_found(workspace, task, mr.number, window, cx)
                 });
             }
             Ok(None) => log::info!("no merge request yet for task {task:?}"),
@@ -863,7 +859,6 @@ impl AppView {
         workspace: WorkspaceId,
         task: TaskId,
         number: u64,
-        issue: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -874,9 +869,6 @@ impl AppView {
             return;
         }
         self.stage_changed(task, cx);
-        if let Some(id) = issue {
-            self.move_issue_to_review(workspace, id, window, cx);
-        }
         let Some(paths) = self.task_paths(task) else {
             return;
         };
@@ -886,7 +878,7 @@ impl AppView {
         }
     }
 
-    fn move_issue_to_review(
+    pub(super) fn move_issue_to_review(
         &mut self,
         workspace: WorkspaceId,
         id: u64,

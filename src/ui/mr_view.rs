@@ -46,6 +46,7 @@ pub enum MrEvent {
     },
     Review(MergeRequest),
     ResolveConflicts(MergeRequest),
+    MarkedReady(MergeRequest),
 }
 
 pub struct MergeRequestsView {
@@ -536,6 +537,9 @@ impl MergeRequestsView {
     }
 
     fn mark_ready(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mr) = self.find(number).cloned() else {
+            return;
+        };
         self.marking_ready = Some(number);
         cx.notify();
         let repo = self.repo_path.clone();
@@ -552,6 +556,7 @@ impl MergeRequestsView {
                             cx,
                         );
                         this.refresh(window, cx);
+                        cx.emit(MrEvent::MarkedReady(mr));
                     }
                     Err(err) => show_error(
                         &mut this.error,

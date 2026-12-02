@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use crate::model::{
     AppState, Selection, Task, TaskId, TaskKind, View, Workspace, WorkspaceId, unix_now,
 };
+use crate::provider::{MergeRequest, closing_issue};
 use crate::stages::StageState;
 
 pub const PLAN_STAGE: &str = "Plan";
@@ -70,6 +71,12 @@ pub fn task_for_branch(state: &AppState, workspace: WorkspaceId, branch: &str) -
         .iter()
         .find(|t| t.kind != TaskKind::Main && !t.archived && t.branch.as_deref() == Some(branch))
         .map(|t| t.id)
+}
+
+pub fn issue_for_mr(state: &AppState, workspace: WorkspaceId, mr: &MergeRequest) -> Option<u64> {
+    task_for_branch(state, workspace, &mr.source_branch)
+        .and_then(|task| find_task(state, task)?.1.issue)
+        .or_else(|| closing_issue(&mr.body))
 }
 
 pub fn new_review_task(number: u64, title: &str, worktree: PathBuf) -> Task {

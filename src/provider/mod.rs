@@ -279,6 +279,29 @@ pub fn issue_branch(id: u64, title: &str) -> String {
     format!("feat/{}", issue_slug(id, title))
 }
 
+pub fn closing_issue(body: &str) -> Option<u64> {
+    const KEYWORDS: [&str; 9] = [
+        "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+    ];
+    let mut words = body.split_whitespace();
+    while let Some(word) = words.next() {
+        let word = word.strip_suffix(':').unwrap_or(word).to_lowercase();
+        if !KEYWORDS.contains(&word.as_str()) {
+            continue;
+        }
+        let digits: String = words
+            .clone()
+            .next()
+            .and_then(|next| next.strip_prefix('#'))
+            .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect())
+            .unwrap_or_default();
+        if let Ok(id) = digits.parse() {
+            return Some(id);
+        }
+    }
+    None
+}
+
 pub fn merged_task_branches(
     branches: &[String],
     merged: &[MergeRequest],
