@@ -11,7 +11,7 @@ use crate::store::{read_optional, write_atomic};
 
 pub use links::{Link, LinkState, check_link, fix_link, load_links};
 pub use memory::{MemoryHit, search_memory};
-pub use skills::{Skill, list_skills};
+pub use skills::{Skill, list_skills, write_skill};
 pub use sync::{SyncReport, sync};
 
 const RULES_FILE: &str = "AGENTS.md";

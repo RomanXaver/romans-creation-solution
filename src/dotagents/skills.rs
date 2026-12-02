@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 
 use super::frontmatter;
 use crate::files::file_name;
-use crate::store::{read_dir_optional, read_optional};
+use crate::store::{read_dir_optional, read_optional, write_atomic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -39,6 +39,10 @@ pub fn list_skills(agents_dir: &Path) -> Result<Vec<Skill>> {
     }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(skills)
+}
+
+pub fn write_skill(path: &Path, text: &str) -> Result<()> {
+    write_atomic(path, text.as_bytes())
 }
 
 #[cfg(test)]
