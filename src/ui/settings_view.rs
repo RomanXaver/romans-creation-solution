@@ -8,10 +8,11 @@ use anyhow::{Context as _, Result};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex,
-    h_resizable, resizable_panel, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, WindowExt as _,
+    h_flex, h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -22,9 +23,11 @@ use gpui_kit::{
 };
 
 use crate::dotagents::{
-    MemoryHit, Skill, list_skills, read_rules, search_memory, write_rules, write_skill,
+    Change, MemoryHit, Published, Skill, create_skill, delete_skill, list_skills, publish,
+    read_rules, search_memory, write_rules, write_skill,
 };
-use crate::ui::dialogs::open_confirm_dialog;
+use crate::files::file_name;
+use crate::ui::dialogs::{TextPrompt, open_confirm_dialog, open_text_dialog};
 use crate::ui::panes::{self, Pane};
 use crate::ui::{muted, notify_error, task_view};
 use crate::update::load_install;
@@ -33,6 +36,7 @@ use harnesses::{Harnesses, load_harnesses};
 
 const SECTION_WIDTH: f32 = 480.;
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
+const RULES_FILE: &str = "AGENTS.md";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingsEvent {
@@ -84,6 +88,36 @@ fn read_file(path: &Path) -> Result<OpenFile> {
 
 type EditorAction = fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>);
 
+struct EditorActions {
+    revert: EditorAction,
+    save: EditorAction,
+    delete: Option<EditorAction>,
+}
+
+fn skill_change(agents_dir: &Path, skill_md: &Path, action: &str) -> Result<Change> {
+    let folder = skill_md
+        .parent()
+        .and_then(|folder| folder.strip_prefix(agents_dir).ok())
+        .with_context(|| {
+            format!(
+                "{} is not a skill in {}",
+                skill_md.display(),
+                agents_dir.display()
+            )
+        })?;
+    Ok(Change {
+        message: format!("{action} {}", file_name(folder)),
+        paths: vec![folder.to_path_buf()],
+    })
+}
+
+fn rules_change() -> Change {
+    Change {
+        paths: vec![PathBuf::from(RULES_FILE)],
+        message: format!("chore(rules): update {RULES_FILE}"),
+    }
+}
+
 struct SettingsData {
     rules: String,
     skills: Vec<Skill>,
@@ -118,6 +152,7 @@ pub struct SettingsView {
     harnesses: Harnesses,
     can_update: bool,
     syncing: bool,
+    publishing: usize,
     memory_search: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -162,6 +197,7 @@ impl SettingsView {
             harnesses: Harnesses::default(),
             can_update: false,
             syncing: false,
+            publishing: 0,
             memory_search: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -224,7 +260,7 @@ impl SettingsView {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
                     this.rules_saved = text;
-                    cx.notify();
+                    this.publish_change(rules_change(), window, cx);
                 }
                 Err(err) => notify_error(format!("Could not save the rules: {err:#}"), window, cx),
             });
@@ -316,7 +352,7 @@ impl SettingsView {
                         this.skill_saved = text;
                     }
                     this.reload(window, cx);
-                    cx.notify();
+                    this.publish_skill(&path, "chore(skills): update", window, cx);
                 }
                 Err(err) => notify_error(format!("Could not save the skill: {err:#}"), window, cx),
             });
@@ -338,6 +374,123 @@ impl SettingsView {
                 }
                 Ok(_) => {}
                 Err(err) => notify_error(format!("{err:#}"), window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn new_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        let prompt = TextPrompt {
+            title: "New skill",
+            placeholder: "skill-name",
+            action: "Create skill",
+        };
+        open_text_dialog(prompt, window, cx, move |name, window, cx| {
+            view.update(cx, |this, cx| this.add_skill(name, window, cx))
+        });
+    }
+
+    fn add_skill(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let agents_dir = self.agents_dir.clone();
+        let create = cx.background_spawn(async move { create_skill(&agents_dir, &name) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = create.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(path) => {
+                    this.reload(window, cx);
+                    this.choose_skill(path.clone(), window, cx);
+                    this.publish_skill(&path, "feat(skills): add", window, cx);
+                }
+                Err(err) => {
+                    notify_error(format!("Could not create the skill: {err:#}"), window, cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_delete_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.open_skill.clone() else {
+            return;
+        };
+        let view = cx.entity();
+        open_confirm_dialog(
+            format!("Delete skill {}?", self.skill_name(&path)).into(),
+            "The whole skill folder is deleted and the change is published.",
+            "Delete",
+            window,
+            cx,
+            move |window, cx| {
+                let path = path.clone();
+                view.update(cx, |this, cx| this.remove_skill(path, window, cx))
+            },
+        );
+    }
+
+    fn remove_skill(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let change = match skill_change(&self.agents_dir, &path, "chore(skills): delete") {
+            Ok(change) => change,
+            Err(err) => return notify_error(format!("{err:#}"), window, cx),
+        };
+        let delete = cx.background_spawn({
+            let path = path.clone();
+            async move { delete_skill(&path) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = delete.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    if this.open_skill.as_ref() == Some(&path) {
+                        this.set_skill(None, window, cx);
+                    }
+                    this.reload(window, cx);
+                    this.publish_change(change, window, cx);
+                }
+                Err(err) => {
+                    notify_error(format!("Could not delete the skill: {err:#}"), window, cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn publish_skill(
+        &mut self,
+        skill_md: &Path,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match skill_change(&self.agents_dir, skill_md, action) {
+            Ok(change) => self.publish_change(change, window, cx),
+            Err(err) => notify_error(format!("Could not publish: {err:#}"), window, cx),
+        }
+    }
+
+    fn publish_change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        self.publishing += 1;
+        cx.notify();
+        let agents_dir = self.agents_dir.clone();
+        let run = cx.background_spawn(async move { publish(&agents_dir, &change) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = run.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.publishing -= 1;
+                match result {
+                    Ok(Published::Unchanged) => {}
+                    Ok(Published::Merged { url }) => {
+                        window
+                            .push_notification(Notification::success(format!("Merged: {url}")), cx);
+                        this.reload(window, cx);
+                    }
+                    Ok(Published::Waiting { url }) => window.push_notification(
+                        Notification::info(format!("PR waits for checks: {url}")),
+                        cx,
+                    ),
+                    Err(err) => notify_error(format!("Could not publish: {err:#}"), window, cx),
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -450,8 +603,12 @@ impl SettingsView {
             "~/.agents/AGENTS.md",
             &self.rules_input,
             self.rules_dirty(cx),
-            Self::revert_rules,
-            Self::save_rules,
+            EditorActions {
+                revert: Self::revert_rules,
+                save: Self::save_rules,
+                delete: None,
+            },
+            self.publishing > 0,
             cx,
         )
     }
@@ -465,16 +622,17 @@ impl SettingsView {
             path.display().to_string(),
             &self.skill_input,
             self.skill_dirty(cx),
-            Self::revert_skill,
-            Self::save_skill,
+            EditorActions {
+                revert: Self::revert_skill,
+                save: Self::save_skill,
+                delete: Some(Self::confirm_delete_skill),
+            },
+            self.publishing > 0,
             cx,
         )
     }
 
     fn skills(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.skills.is_empty() {
-            return task_view::placeholder("No skills in ~/.agents/skills", cx);
-        }
         let rows = self.skills.iter().enumerate().map(|(ix, skill)| {
             let path = skill.path.clone();
             let selected = self.open_skill.as_ref() == Some(&skill.path);
@@ -501,16 +659,42 @@ impl SettingsView {
                     this.choose_skill(path.clone(), window, cx)
                 }))
         });
-        list_and_detail(
-            div()
-                .id("skills")
-                .size_full()
-                .overflow_y_scroll()
-                .children(rows)
-                .into_any_element(),
-            self.skill_editor(cx),
-            cx,
-        )
+        let new_skill = div()
+            .flex_none()
+            .p_2()
+            .mb_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                Button::new("new-skill")
+                    .outline()
+                    .small()
+                    .w_full()
+                    .icon(IconName::Plus)
+                    .label("New skill")
+                    .on_click(cx.listener(|this, _, window, cx| this.new_skill(window, cx))),
+            );
+        let list = v_flex()
+            .size_full()
+            .child(new_skill)
+            .when(self.skills.is_empty(), |this| {
+                this.child(
+                    div()
+                        .px_3()
+                        .child(muted("No skills in ~/.agents/skills", cx)),
+                )
+            })
+            .child(
+                div()
+                    .id("skills")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .into_any_element();
+        list_and_detail(list, self.skill_editor(cx), cx)
     }
 
     fn memory(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -596,10 +780,15 @@ fn editor(
     path: impl Into<SharedString>,
     input: &Entity<TextareaState>,
     dirty: bool,
-    revert: EditorAction,
-    save: EditorAction,
+    actions: EditorActions,
+    publishing: bool,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
+    let EditorActions {
+        revert,
+        save,
+        delete,
+    } = actions;
     let header = h_flex()
         .gap_2()
         .child(title(title_text, cx))
@@ -613,6 +802,18 @@ fn editor(
             )
         })
         .child(div().flex_1())
+        .when(publishing, |this| {
+            this.child(muted("Publishing\u{2026}", cx))
+        })
+        .when_some(delete, |this, delete| {
+            this.child(
+                Button::new("delete-file")
+                    .danger()
+                    .small()
+                    .label("Delete")
+                    .on_click(cx.listener(move |this, _, window, cx| delete(this, window, cx))),
+            )
+        })
         .child(
             Button::new("revert-file")
                 .outline()
@@ -703,5 +904,39 @@ mod tests {
     #[test]
     fn choosing_another_theme_saves_its_name() {
         assert_eq!(theme_choice("Dune"), Some("Dune".to_string()));
+    }
+
+    #[test]
+    fn a_skill_change_names_the_skill_folder_relative_to_the_agents_dir() {
+        let agents = Path::new("/home/me/.agents");
+
+        let change = skill_change(
+            agents,
+            &agents.join("skills/plan/SKILL.md"),
+            "chore(skills): update",
+        )
+        .unwrap();
+
+        assert_eq!(change.paths, [PathBuf::from("skills/plan")]);
+        assert_eq!(change.message, "chore(skills): update plan");
+    }
+
+    #[test]
+    fn a_skill_outside_the_agents_dir_has_no_change() {
+        let change = skill_change(
+            Path::new("/home/me/.agents"),
+            Path::new("/elsewhere/skills/plan/SKILL.md"),
+            "feat(skills): add",
+        );
+
+        assert!(change.is_err());
+    }
+
+    #[test]
+    fn the_rules_change_publishes_agents_md() {
+        let change = rules_change();
+
+        assert_eq!(change.paths, [PathBuf::from("AGENTS.md")]);
+        assert_eq!(change.message, "chore(rules): update AGENTS.md");
     }
 }
