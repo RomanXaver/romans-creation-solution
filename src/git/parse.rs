@@ -6,6 +6,12 @@ pub struct FileStatus {
     pub unstaged: Change,
 }
 
+impl FileStatus {
+    pub fn is_conflicted(&self) -> bool {
+        self.staged == Change::Conflicted || self.unstaged == Change::Conflicted
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     None,
@@ -296,5 +302,12 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_file_is_conflicted_when_either_side_is_conflicted() {
+        assert!(status("f", Change::Conflicted, Change::None).is_conflicted());
+        assert!(status("f", Change::None, Change::Conflicted).is_conflicted());
+        assert!(!status("f", Change::Modified, Change::Untracked).is_conflicted());
     }
 }

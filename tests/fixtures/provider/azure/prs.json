@@ -18,6 +18,8 @@
     ],
     "sourceRefName": "refs/heads/feat/12-add-cart",
     "status": "active",
+    "mergeStatus": "conflicts",
+    "forkSource": { "repository": { "name": "shop-fork" } },
     "targetRefName": "refs/heads/main",
     "title": "Add cart"
   },
@@ -35,7 +37,43 @@
     "reviewers": [],
     "sourceRefName": "refs/heads/feat/13-invoice",
     "status": "completed",
+    "mergeStatus": "succeeded",
     "targetRefName": "refs/heads/main",
     "title": "Pay with invoice"
+  },
+  {
+    "createdBy": { "displayName": "Alice Example", "uniqueName": "alice@example.com" },
+    "creationDate": "2026-11-10T08:00:00.000Z",
+    "isDraft": false,
+    "lastMergeSourceCommit": { "commitId": "4444444444444444444444444444444444444444" },
+    "lastMergeTargetCommit": { "commitId": "2222222222222222222222222222222222222222" },
+    "pullRequestId": 40,
+    "repository": {
+      "name": "shop",
+      "webUrl": "https://dev.azure.com/acme/Shop/_git/shop"
+    },
+    "reviewers": [],
+    "sourceRefName": "refs/heads/feat/40-extra",
+    "status": "active",
+    "mergeStatus": "queued",
+    "targetRefName": "refs/heads/main",
+    "title": "Extra 40"
+  },
+  {
+    "createdBy": { "displayName": "Alice Example", "uniqueName": "alice@example.com" },
+    "creationDate": "2026-11-10T08:00:00.000Z",
+    "isDraft": false,
+    "lastMergeSourceCommit": { "commitId": "4444444444444444444444444444444444444444" },
+    "lastMergeTargetCommit": { "commitId": "2222222222222222222222222222222222222222" },
+    "pullRequestId": 39,
+    "repository": {
+      "name": "shop",
+      "webUrl": "https://dev.azure.com/acme/Shop/_git/shop"
+    },
+    "reviewers": [],
+    "sourceRefName": "refs/heads/feat/39-extra",
+    "status": "active",
+    "targetRefName": "refs/heads/main",
+    "title": "Extra 39"
   }
 ]

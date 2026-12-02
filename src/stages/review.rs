@@ -170,6 +170,8 @@ mod tests {
             approved_by: Vec::new(),
             unresolved_threads: 0,
             url: String::new(),
+            has_conflicts: false,
+            from_fork: false,
         }
     }
 

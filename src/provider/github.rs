@@ -48,7 +48,7 @@ const SET_STATUS_MUTATION: &str = r#"mutation($project: ID!, $item: ID!, $field:
 
 const PULL_REQUESTS_QUERY: &str = r#"query($q: String!, $first: Int!) {
   search(query: $q, type: ISSUE, first: $first) { nodes { ... on PullRequest {
-    number title body url state isDraft headRefName baseRefName author { login }
+    number title body url state isDraft headRefName baseRefName author { login } mergeable isCrossRepository
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
     latestReviews(first: 20) { nodes { state author { login } } }
     reviewThreads(first: 100) { nodes { isResolved } } } } } }"#;
@@ -274,6 +274,16 @@ struct Resolved {
     is_resolved: bool,
 }
 
+#[derive(Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum MergeState {
+    Mergeable,
+    Conflicting,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PullRequestNode {
@@ -286,6 +296,10 @@ struct PullRequestNode {
     head_ref_name: String,
     base_ref_name: String,
     author: Option<Login>,
+    #[serde(default)]
+    mergeable: MergeState,
+    #[serde(default)]
+    is_cross_repository: bool,
     commits: Nodes<CommitNode>,
     latest_reviews: Nodes<ReviewNode>,
     review_threads: Nodes<Resolved>,
@@ -535,6 +549,8 @@ fn to_merge_request(node: PullRequestNode) -> MergeRequest {
             .filter(|thread| !thread.is_resolved)
             .count(),
         url: node.url,
+        has_conflicts: node.mergeable == MergeState::Conflicting,
+        from_fork: node.is_cross_repository,
     }
 }
 
@@ -1013,6 +1029,7 @@ mod tests {
                 (13982, Pipeline::None, 14, MrState::Open),
                 (13899, Pipeline::Passed, 0, MrState::Open),
                 (13506, Pipeline::None, 4, MrState::Open),
+                (13400, Pipeline::None, 4, MrState::Open),
             ]
         );
         assert_eq!(
@@ -1020,6 +1037,43 @@ mod tests {
             "fix/13804-gh-issue-create-errors-after-successful"
         );
         assert_eq!(prs[1].target_branch, "trunk");
+    }
+
+    #[test]
+    fn a_conflicting_pull_request_is_flagged() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert!(prs[0].has_conflicts);
+    }
+
+    #[test]
+    fn a_mergeable_pull_request_has_no_conflicts() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert!(!prs[1].has_conflicts);
+    }
+
+    #[test]
+    fn a_pull_request_without_a_mergeable_state_has_no_conflicts() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert!(!prs[2].has_conflicts);
+    }
+
+    #[test]
+    fn an_unknown_mergeable_state_has_no_conflicts() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert_eq!(prs[3].number, 13400);
+        assert!(!prs[3].has_conflicts);
+    }
+
+    #[test]
+    fn a_cross_repository_pull_request_is_flagged_as_from_a_fork() {
+        let prs = parse_pull_requests(&fixture("prs.json")).unwrap();
+
+        assert!(prs[0].from_fork);
+        assert!(!prs[1].from_fork);
     }
 
     #[test]

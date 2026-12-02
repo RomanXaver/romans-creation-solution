@@ -117,12 +117,9 @@ fn after_update(previous: UpdateStatus, failed: bool, agents_busy: bool) -> Afte
 }
 
 fn agents_busy(statuses: impl IntoIterator<Item = Option<TaskAgentStatus>>) -> bool {
-    statuses.into_iter().any(|status| {
-        matches!(
-            status,
-            Some(TaskAgentStatus::Working | TaskAgentStatus::WaitingForYou)
-        )
-    })
+    statuses
+        .into_iter()
+        .any(|status| status.is_some_and(TaskAgentStatus::is_active))
 }
 
 fn restart(cx: &mut App) {

