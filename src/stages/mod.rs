@@ -1,4 +1,5 @@
 pub mod checks;
+pub mod diagram;
 pub mod drafts;
 pub mod findings;
 pub mod flow;

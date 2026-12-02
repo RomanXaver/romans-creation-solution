@@ -114,6 +114,7 @@ pub enum TaskKind {
 pub enum View {
     #[default]
     Agent,
+    Workflow,
     Git,
     Editor,
     Terminal,

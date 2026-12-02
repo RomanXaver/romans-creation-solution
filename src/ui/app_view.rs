@@ -20,7 +20,7 @@ use gpui_kit::{
 
 use crate::actions::{
     AddWorkspace, NewTask, OpenSettings, ShowAgent, ShowBoard, ShowEditor, ShowGit,
-    ShowMergeRequests, ShowNeedsYou, ShowTerminal,
+    ShowMergeRequests, ShowNeedsYou, ShowTerminal, ShowWorkflow,
 };
 use crate::agents::connection::AgentThread;
 use crate::agents::hub::{AgentHub, AgentHubEvent};
@@ -28,10 +28,10 @@ use crate::env::task_env;
 use crate::model::{
     AppState, Selection, Task, TaskId, View, WindowGeometry, WorkspaceId, unix_now,
 };
-use crate::stages::active_stage;
 use crate::stages::checks::CheckRuns;
 use crate::stages::flow::TaskFiles;
 use crate::stages::workflow::{Workflow, default_workflow, load_workflow};
+use crate::stages::{active_stage, diagram};
 use crate::terminal::TerminalPanel;
 use crate::ui::agent_view::AgentView;
 use crate::ui::board_view::{BoardEvent, BoardView};
@@ -43,6 +43,7 @@ use crate::ui::mr_view::{MergeRequestsView, MrEvent};
 use crate::ui::settings_view::{SettingsEvent, SettingsView};
 use crate::ui::stage_panel::{ChecksStatus, StageEvent, StagePanel};
 use crate::ui::status_bar::UpdateStatus;
+use crate::ui::workflow_view::WorkflowView;
 use crate::ui::{notify_error, sidebar, state, status_bar, task_view};
 use crate::worktree::{self, WorktreeInfo};
 use crate::{paths, store, theme};
@@ -63,6 +64,7 @@ pub struct AppView {
     hub: Entity<AgentHub>,
     agents: HashMap<TaskId, Entity<AgentView>>,
     stage_panels: HashMap<TaskId, Entity<StagePanel>>,
+    workflows: HashMap<TaskId, Entity<WorkflowView>>,
     gits: HashMap<TaskId, Entity<GitView>>,
     editors: HashMap<TaskId, Entity<EditorView>>,
     terminals: HashMap<TaskId, Entity<TerminalPanel>>,
@@ -214,6 +216,7 @@ impl AppView {
             hub,
             agents: HashMap::new(),
             stage_panels: HashMap::new(),
+            workflows: HashMap::new(),
             gits: HashMap::new(),
             editors: HashMap::new(),
             terminals: HashMap::new(),
@@ -278,6 +281,7 @@ impl AppView {
         let (_, task) = state::selected_task(&self.state)?;
         Some(match task.view {
             View::Agent => self.selected_agent(window, cx)?.focus_handle(cx),
+            View::Workflow => self.selected_workflow(window, cx)?.focus_handle(cx),
             View::Git => self.selected_git(window, cx)?.focus_handle(cx),
             View::Editor => self.selected_editor(window, cx)?.focus_handle(cx),
             View::Terminal => self.selected_terminal(window, cx)?.focus_handle(cx),
@@ -304,6 +308,25 @@ impl AppView {
         self.agents.insert(task_id, agent.clone());
         self.push_review(task_id, cx);
         Some(agent)
+    }
+
+    fn selected_workflow(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<WorkflowView>> {
+        let (workspace, task) = state::selected_task(&self.state)?;
+        if task.view != View::Workflow || !diagram::has_workflow(task) {
+            return None;
+        }
+        if let Some(workflow) = self.workflows.get(&task.id) {
+            return Some(workflow.clone());
+        }
+        let (workspace, task) = (workspace.id, task.clone());
+        let stage_panel = self.stage_panel(workspace, &task, window, cx);
+        let workflow = cx.new(|cx| WorkflowView::new(stage_panel, cx));
+        self.workflows.insert(task.id, workflow.clone());
+        Some(workflow)
     }
 
     fn stage_panel(
@@ -585,6 +608,7 @@ impl AppView {
     fn drop_task_views(&mut self, task: TaskId, cx: &mut Context<Self>) -> Option<KeptEdits> {
         self.agents.remove(&task);
         self.stage_panels.remove(&task);
+        self.workflows.remove(&task);
         self.stage_files.remove(&task);
         self.checks_status.remove(&task);
         self.check_runs.forget(task);
@@ -973,6 +997,10 @@ impl AppView {
         self.set_view(View::Agent, window, cx);
     }
 
+    fn on_show_workflow(&mut self, _: &ShowWorkflow, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(View::Workflow, window, cx);
+    }
+
     fn on_show_git(&mut self, _: &ShowGit, window: &mut Window, cx: &mut Context<Self>) {
         self.set_view(View::Git, window, cx);
     }
@@ -1005,20 +1033,20 @@ impl AppView {
             }
             Some(Selection::Settings) => self.settings(window, cx).into_any_element(),
             Some(Selection::Task(..)) => {
-                let agent = self.selected_agent(window, cx);
-                let git = self.selected_git(window, cx);
-                let editor = self.selected_editor(window, cx);
-                let terminal = self.selected_terminal(window, cx);
+                let views = task_view::TaskViews {
+                    agent: self.selected_agent(window, cx),
+                    workflow: self.selected_workflow(window, cx),
+                    git: self.selected_git(window, cx),
+                    editor: self.selected_editor(window, cx),
+                    terminal: self.selected_terminal(window, cx),
+                };
                 let Some((_, task)) = state::selected_task(&self.state) else {
                     return task_view::placeholder("", cx);
                 };
                 let view = cx.entity();
                 task_view::render_task_view(
                     task,
-                    agent,
-                    git,
-                    editor,
-                    terminal,
+                    views,
                     move |selected, window, cx| {
                         view.update(cx, |this, cx| this.set_view(selected, window, cx));
                     },
@@ -1193,6 +1221,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::on_new_task))
             .on_action(cx.listener(Self::on_add_workspace))
             .on_action(cx.listener(Self::on_show_agent))
+            .on_action(cx.listener(Self::on_show_workflow))
             .on_action(cx.listener(Self::on_show_git))
             .on_action(cx.listener(Self::on_show_editor))
             .on_action(cx.listener(Self::on_show_terminal))

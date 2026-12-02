@@ -10,6 +10,7 @@ actions!(
         OpenSettings,
         AddWorkspace,
         ShowAgent,
+        ShowWorkflow,
         ShowGit,
         ShowEditor,
         ShowTerminal,
@@ -54,9 +55,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-o", AddWorkspace, None),
         KeyBinding::new("cmd-1", ShowAgent, None),
-        KeyBinding::new("cmd-2", ShowGit, None),
-        KeyBinding::new("cmd-3", ShowEditor, None),
-        KeyBinding::new("cmd-4", ShowTerminal, None),
+        KeyBinding::new("cmd-2", ShowWorkflow, None),
+        KeyBinding::new("cmd-3", ShowGit, None),
+        KeyBinding::new("cmd-4", ShowEditor, None),
+        KeyBinding::new("cmd-5", ShowTerminal, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-t", NewTerminalTab, Some("TerminalPanel")),
         KeyBinding::new("cmd-w", CloseTerminalTab, Some("TerminalPanel")),
@@ -92,4 +94,42 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseEditorTab, Some("EditorView")),
     ]);
     cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{Action, Keystroke, TestAppContext};
+
+    fn bound(cx: &mut TestAppContext, keys: &'static str, action: &dyn Action) -> bool {
+        cx.update(|cx| {
+            bind_keys(cx);
+            let input = [Keystroke::parse(keys).unwrap()];
+            cx.key_bindings()
+                .borrow()
+                .all_bindings_for_input(&input)
+                .first()
+                .is_some_and(|binding| binding.action().partial_eq(action))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn cmd_2_shows_the_workflow(cx: &mut TestAppContext) {
+        assert!(bound(cx, "cmd-2", &ShowWorkflow));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_3_shows_git(cx: &mut TestAppContext) {
+        assert!(bound(cx, "cmd-3", &ShowGit));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_4_shows_the_editor(cx: &mut TestAppContext) {
+        assert!(bound(cx, "cmd-4", &ShowEditor));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_5_shows_the_terminal(cx: &mut TestAppContext) {
+        assert!(bound(cx, "cmd-5", &ShowTerminal));
+    }
 }
