@@ -1,12 +1,11 @@
-use std::io::{Read, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
-
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+
+use crate::process::wait_with_timeout;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -47,23 +46,16 @@ fn run_with_timeout(
         pipe.write_all(input.as_bytes())
             .with_context(|| format!("write to {command_line}"))?;
     }
-    let stdout = read_in_background(child.stdout.take().context("stdout is not piped")?);
-    let stderr = read_in_background(child.stderr.take().context("stderr is not piped")?);
-    let stdout = match stdout.recv_timeout(timeout) {
-        Ok(output) => output.with_context(|| format!("read {command_line}"))?,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("{command_line} timed out after {timeout:?}");
-        }
+    let Some(output) =
+        wait_with_timeout(&mut child, timeout).with_context(|| format!("read {command_line}"))?
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("{command_line} timed out after {timeout:?}");
     };
-    let status = child
-        .wait()
-        .with_context(|| format!("run {command_line}"))?;
-    if !status.success() {
-        let stderr = stderr.recv().ok().and_then(Result::ok).unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&stderr);
-        let stdout = String::from_utf8_lossy(&stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let reason = if stderr.trim().is_empty() {
             stdout.trim()
         } else {
@@ -71,17 +63,7 @@ fn run_with_timeout(
         };
         bail!("{command_line} failed: {reason}");
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
-}
-
-fn read_in_background(mut pipe: impl Read + Send + 'static) -> Receiver<std::io::Result<Vec<u8>>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut output = Vec::new();
-        let result = pipe.read_to_end(&mut output).map(|_| output);
-        let _ = sender.send(result);
-    });
-    receiver
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn command_line(program: &str, args: &[&str]) -> String {

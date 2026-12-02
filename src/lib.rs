@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod agents;
+pub mod cleanup;
 pub mod dotagents;
 pub mod env;
 pub mod files;

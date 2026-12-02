@@ -24,6 +24,7 @@ use crate::actions::{
 };
 use crate::agents::connection::AgentThread;
 use crate::agents::hub::{AgentHub, AgentHubEvent};
+use crate::cleanup;
 use crate::env::task_env;
 use crate::model::{
     AppState, Selection, Task, TaskId, View, WindowGeometry, WorkspaceId, unix_now,
@@ -45,7 +46,7 @@ use crate::ui::stage_panel::{ChecksStatus, StageEvent, StagePanel};
 use crate::ui::status_bar::UpdateStatus;
 use crate::ui::workflow_view::WorkflowView;
 use crate::ui::{notify_error, sidebar, state, status_bar, task_view};
-use crate::worktree::{self, WorktreeInfo};
+use crate::worktree;
 use crate::{paths, store, theme};
 
 const LOGO_SIZE: f32 = 16.;
@@ -919,39 +920,26 @@ impl AppView {
         };
         let name = target.name.clone();
         let repo_path = target.repo_path.clone();
-        let known = state::known_worktrees(target);
-        let in_use = state::task_branches(target);
+        let script = cleanup::script_path();
         let lookup = cx.background_spawn({
             let repo_path = repo_path.clone();
-            async move {
-                let worktrees =
-                    worktree::orphaned_worktrees(&repo_path, &paths::worktrees_root(), &known)?;
-                let branches = worktree::stale_branches(&repo_path, &in_use)?;
-                anyhow::Ok((worktrees, branches))
-            }
+            async move { cleanup::run(&script, &repo_path, cleanup::Mode::DryRun) }
         });
         cx.spawn_in(window, async move |_, cx| {
             let result = lookup.await;
             let _ = cx.update(|window, cx| match result {
-                Ok((worktrees, branches)) if worktrees.is_empty() && branches.is_empty() => {
+                Ok(report) if report.removed.is_empty() => {
                     window.push_notification(
                         Notification::info(format!("Nothing to clean up in {name}")),
                         cx,
                     );
                 }
-                Ok((worktrees, branches)) => dialogs::open_cleanup_dialog(
-                    name,
-                    worktrees,
-                    branches,
-                    window,
-                    cx,
-                    move |worktrees, branches, window, cx| {
-                        run_cleanup(repo_path.clone(), worktrees, branches, window, cx);
-                    },
-                ),
-                Err(err) => {
-                    notify_error(format!("Could not look for leftovers: {err:#}"), window, cx)
+                Ok(report) => {
+                    dialogs::open_cleanup_dialog(name, report, window, cx, move |window, cx| {
+                        run_cleanup(repo_path.clone(), window, cx);
+                    })
                 }
+                Err(err) => notify_error(format!("{err:#}"), window, cx),
             });
         })
         .detach();
@@ -1155,39 +1143,19 @@ fn show_kept_edits(kept: &KeptEdits, window: &mut Window, cx: &mut App) {
     });
 }
 
-fn run_cleanup(
-    repo_path: PathBuf,
-    worktrees: Vec<WorktreeInfo>,
-    branches: Vec<String>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let removal = cx.background_spawn(async move {
-        let worktree_errors = worktrees.iter().filter_map(|info| {
-            worktree::remove_worktree(&repo_path, &info.path, None)
-                .err()
-                .map(|err| format!("{}: {err:#}", info.path.display()))
-        });
-        let branch_errors = branches.iter().filter_map(|branch| {
-            worktree::delete_branch(&repo_path, branch)
-                .err()
-                .map(|err| format!("{branch}: {err:#}"))
-        });
-        worktree_errors.chain(branch_errors).collect::<Vec<_>>()
-    });
+fn run_cleanup(repo_path: PathBuf, window: &mut Window, cx: &mut App) {
+    let script = cleanup::script_path();
+    let removal = cx
+        .background_spawn(async move { cleanup::run(&script, &repo_path, cleanup::Mode::Remove) });
     window
         .spawn(cx, async move |cx| {
-            let errors = removal.await;
-            let _ = cx.update(|window, cx| {
-                if errors.is_empty() {
-                    window.push_notification(Notification::success("Clean-up finished"), cx);
-                } else {
-                    notify_error(
-                        format!("Clean-up failed for {}", errors.join("; ")),
-                        window,
-                        cx,
-                    );
+            let result = removal.await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(report) if report.summary.is_empty() => {
+                    window.push_notification(Notification::success("Clean-up finished"), cx)
                 }
+                Ok(report) => window.push_notification(Notification::success(report.summary), cx),
+                Err(err) => notify_error(format!("{err:#}"), window, cx),
             });
         })
         .detach();

@@ -179,10 +179,6 @@ pub fn find_task(state: &AppState, task: TaskId) -> Option<(&Workspace, &Task)> 
         .find_map(|w| Some((w, w.tasks.iter().find(|t| t.id == task)?)))
 }
 
-pub fn known_worktrees(workspace: &Workspace) -> Vec<PathBuf> {
-    workspace.tasks.iter().map(|t| t.worktree.clone()).collect()
-}
-
 pub fn task_branches(workspace: &Workspace) -> Vec<String> {
     workspace
         .tasks
@@ -483,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn known_worktrees_and_branches_cover_all_tasks() {
+    fn task_branches_cover_all_tasks() {
         let mut state = AppState::default();
         let ws = add_workspace(&mut state, PathBuf::from("/a"), "a".to_string());
         add_task(&mut state, ws, feature_task("one"));
@@ -492,14 +488,6 @@ mod tests {
         state.workspaces[0].tasks.push(archived);
         let workspace = &state.workspaces[0];
 
-        assert_eq!(
-            known_worktrees(workspace),
-            vec![
-                PathBuf::from("/a"),
-                PathBuf::from("/wt/one"),
-                PathBuf::from("/wt/two")
-            ]
-        );
         assert_eq!(
             task_branches(workspace),
             vec!["feat/one".to_string(), "feat/two".to_string()]
