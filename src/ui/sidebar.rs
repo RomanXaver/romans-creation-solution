@@ -43,8 +43,7 @@ pub fn render_sidebar(
     let workspaces: Vec<WorkspaceBlock> = state
         .workspaces
         .iter()
-        .enumerate()
-        .map(|(ix, workspace)| workspace_block(ix, workspace, selection, view, hub.read(cx), cx))
+        .map(|workspace| workspace_block(workspace, selection, view, hub.read(cx), cx))
         .collect();
     let settings = SidebarMenu::new().child(
         SidebarMenuItem::new("Settings")
@@ -251,7 +250,6 @@ impl WorktreeCard {
 }
 
 fn workspace_block(
-    ix: usize,
     workspace: &Workspace,
     selection: Option<&Selection>,
     view: &Entity<AppView>,
@@ -268,21 +266,6 @@ fn workspace_block(
         .on_click({
             let view = view.clone();
             move |_, _, cx| view.update(cx, |this, cx| this.toggle_expanded(id, cx))
-        })
-        .suffix({
-            let view = view.clone();
-            move |_, _| {
-                let view = view.clone();
-                Button::new(("add-task", ix))
-                    .icon(IconName::Plus)
-                    .ghost()
-                    .xsmall()
-                    .tooltip("New task (\u{2318}N)")
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        view.update(cx, |this, cx| this.open_new_task(id, window, cx));
-                    })
-            }
         })
         .context_menu({
             let view = view.clone();
