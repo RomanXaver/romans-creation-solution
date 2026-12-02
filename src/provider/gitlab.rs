@@ -536,34 +536,38 @@ pub fn general_note(verdict: ReviewVerdict, body: &str) -> String {
 
 pub fn draft_notes(refs: &DiffRefs, body: &str, comments: &[DraftComment]) -> Vec<Value> {
     let general = (!body.trim().is_empty()).then(|| json!({ "note": body }));
-    let positioned = comments.iter().map(|comment| {
-        let line_key = match comment.side {
-            DiffSide::Old => "old_line",
-            DiffSide::New => "new_line",
-        };
-        let mut position = json!({
-            "position_type": "text",
-            "base_sha": refs.base_sha,
-            "start_sha": refs.start_sha,
-            "head_sha": refs.head_sha,
-            "old_path": comment.path,
-            "new_path": comment.path,
-        });
-        position[line_key] = json!(comment.line);
-        if let Some(old_line) = comment.old_line {
-            position["old_line"] = json!(old_line);
-        }
-        json!({ "note": comment.body, "position": position })
-    });
+    let positioned = comments
+        .iter()
+        .map(|comment| json!({ "note": comment.body, "position": text_position(refs, comment) }));
     general.into_iter().chain(positioned).collect()
 }
 
-pub fn issue_note_args(id: u64) -> Vec<String> {
+fn text_position(refs: &DiffRefs, comment: &DraftComment) -> Value {
+    let line_key = match comment.side {
+        DiffSide::Old => "old_line",
+        DiffSide::New => "new_line",
+    };
+    let mut position = json!({
+        "position_type": "text",
+        "base_sha": refs.base_sha,
+        "start_sha": refs.start_sha,
+        "head_sha": refs.head_sha,
+        "old_path": comment.path,
+        "new_path": comment.path,
+    });
+    position[line_key] = json!(comment.line);
+    if let Some(old_line) = comment.old_line {
+        position["old_line"] = json!(old_line);
+    }
+    position
+}
+
+fn json_post_args(endpoint: &str) -> Vec<String> {
     owned(&[
         "api",
         "--method",
         "POST",
-        &format!("{PROJECT}/issues/{id}/notes"),
+        endpoint,
         "-H",
         JSON_HEADER,
         "--input",
@@ -571,41 +575,50 @@ pub fn issue_note_args(id: u64) -> Vec<String> {
     ])
 }
 
-pub fn merge_request_note_args(_number: u64) -> Vec<String> {
-    todo!()
+pub fn issue_note_args(id: u64) -> Vec<String> {
+    json_post_args(&format!("{PROJECT}/issues/{id}/notes"))
+}
+
+pub fn merge_request_note_args(number: u64) -> Vec<String> {
+    json_post_args(&format!("{PROJECT}/merge_requests/{number}/notes"))
 }
 
 pub fn note_input(body: &str) -> Value {
     json!({ "body": body })
 }
 
-pub fn parse_conversation(_json: &str) -> Result<Vec<Comment>> {
-    todo!()
+pub fn parse_conversation(json: &str) -> Result<Vec<Comment>> {
+    let discussions: Vec<DiscussionJson> = read(json)?;
+    Ok(discussions
+        .into_iter()
+        .filter(|discussion| {
+            discussion
+                .notes
+                .first()
+                .is_some_and(|first| first.position.is_none())
+        })
+        .flat_map(|discussion| discussion.notes)
+        .filter(|note| !note.system)
+        .map(to_comment)
+        .collect())
 }
 
-pub fn line_discussion_args(_number: u64) -> Vec<String> {
-    todo!()
+pub fn line_discussion_args(number: u64) -> Vec<String> {
+    json_post_args(&format!("{PROJECT}/merge_requests/{number}/discussions"))
 }
 
-pub fn line_discussion_input(_refs: &DiffRefs, _comment: &DraftComment) -> Value {
-    todo!()
+pub fn line_discussion_input(refs: &DiffRefs, comment: &DraftComment) -> Value {
+    json!({ "body": comment.body, "position": text_position(refs, comment) })
 }
 
-pub fn discussion_note_args(_number: u64, _discussion_id: &str) -> Vec<String> {
-    todo!()
+pub fn discussion_note_args(number: u64, discussion_id: &str) -> Vec<String> {
+    json_post_args(&format!(
+        "{PROJECT}/merge_requests/{number}/discussions/{discussion_id}/notes"
+    ))
 }
 
 pub fn draft_note_args(number: u64) -> Vec<String> {
-    owned(&[
-        "api",
-        "--method",
-        "POST",
-        &format!("{PROJECT}/merge_requests/{number}/draft_notes"),
-        "-H",
-        JSON_HEADER,
-        "--input",
-        "-",
-    ])
+    json_post_args(&format!("{PROJECT}/merge_requests/{number}/draft_notes"))
 }
 
 pub fn publish_args(number: u64) -> Vec<String> {
@@ -701,6 +714,21 @@ impl GitLab {
         self.glab(&owned(&["api", "--paginate", endpoint]))
     }
 
+    fn glab_with_input(&self, args: &[String], input: &Value) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        cli::run_with_input("glab", &args, &self.repo, Some(&input.to_string()))
+    }
+
+    fn diff_refs(&self, number: u64) -> Result<DiffRefs> {
+        parse_diff_refs(&self.get(&format!("{PROJECT}/merge_requests/{number}"))?)
+    }
+
+    fn discussions(&self, number: u64) -> Result<String> {
+        self.get(&format!(
+            "{PROJECT}/merge_requests/{number}/discussions?per_page=100"
+        ))
+    }
+
     fn board_lists(&self) -> Result<BoardLists> {
         board_lists_or_default(self.get(&format!("{PROJECT}/boards")))
     }
@@ -726,14 +754,7 @@ impl GitLab {
     }
 
     fn create_draft(&self, number: u64, note: &Value) -> Result<u64> {
-        let args = draft_note_args(number);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        parse_draft_id(&cli::run_with_input(
-            "glab",
-            &args,
-            &self.repo,
-            Some(&note.to_string()),
-        )?)
+        parse_draft_id(&self.glab_with_input(&draft_note_args(number), note)?)
     }
 
     fn delete_draft(&self, number: u64, draft: u64) {
@@ -816,9 +837,7 @@ impl Provider for GitLab {
     }
 
     fn threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
-        parse_threads(&self.get(&format!(
-            "{PROJECT}/merge_requests/{number}/discussions?per_page=100"
-        ))?)
+        parse_threads(&self.discussions(number)?)
     }
 
     fn submit_review(
@@ -828,7 +847,7 @@ impl Provider for GitLab {
         body: &str,
         comments: &[DraftComment],
     ) -> Result<ReviewOutcome> {
-        let refs = parse_diff_refs(&self.get(&format!("{PROJECT}/merge_requests/{number}"))?)?;
+        let refs = self.diff_refs(number)?;
         let notes = draft_notes(&refs, &general_note(verdict, body), comments);
         let created = post_drafts(
             &notes,
@@ -854,27 +873,32 @@ impl Provider for GitLab {
         format!("merge-requests/{number}/head")
     }
 
-    fn conversation(&self, _number: u64) -> Result<Vec<Comment>> {
-        todo!()
+    fn conversation(&self, number: u64) -> Result<Vec<Comment>> {
+        parse_conversation(&self.discussions(number)?)
     }
 
-    fn comment_on_merge_request(&self, _number: u64, _body: &str) -> Result<()> {
-        todo!()
+    fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()> {
+        self.glab_with_input(&merge_request_note_args(number), &note_input(body))
+            .map(drop)
     }
 
-    fn comment_on_line(&self, _number: u64, _comment: &DraftComment) -> Result<()> {
-        todo!()
+    fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()> {
+        let refs = self.diff_refs(number)?;
+        self.glab_with_input(
+            &line_discussion_args(number),
+            &line_discussion_input(&refs, comment),
+        )
+        .map(drop)
     }
 
-    fn reply_to_thread(&self, _number: u64, _thread_id: &str, _body: &str) -> Result<()> {
-        todo!()
+    fn reply_to_thread(&self, number: u64, thread_id: &str, body: &str) -> Result<()> {
+        self.glab_with_input(&discussion_note_args(number, thread_id), &note_input(body))
+            .map(drop)
     }
 
     fn comment_on_issue(&self, id: u64, body: &str) -> Result<()> {
-        let args = issue_note_args(id);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let input = note_input(body).to_string();
-        cli::run_with_input("glab", &args, &self.repo, Some(&input)).map(drop)
+        self.glab_with_input(&issue_note_args(id), &note_input(body))
+            .map(drop)
     }
 }
 

@@ -58,12 +58,16 @@ const THREADS_QUERY: &str = r#"query($owner: String!, $name: String!, $number: I
     reviewThreads(first: 100) { nodes { id isResolved path line originalLine diffSide
       comments(first: 100) { nodes { author { login } body createdAt } } } } } } }"#;
 
+const THREAD_REPLY_MUTATION: &str = r#"mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { comment { id } } }"#;
+
 const SCOPE_HINT: &str = "Run `gh auth refresh -s project` once so gh can read GitHub Projects.";
 const GHOST: &str = "ghost";
 const MERGED_LIMIT: u64 = 50;
 const BRANCH_SEARCH_LIMIT: u64 = 20;
 const OPEN_LIMIT: u64 = 100;
 const OPEN_FILTER: &str = "is:open";
+const CONVERSATION_LIMIT: u64 = 100;
 
 pub struct GitHub {
     pub repo: PathBuf,
@@ -151,6 +155,13 @@ struct IssuesRepository {
 #[serde(rename_all = "camelCase")]
 struct CommentNode {
     author: Option<Login>,
+    body: String,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+struct IssueCommentJson {
+    user: Option<Login>,
     body: String,
     created_at: String,
 }
@@ -668,10 +679,7 @@ pub fn review_body(verdict: ReviewVerdict, body: &str, comments: &[DraftComment]
             json!({
                 "path": comment.path,
                 "line": comment.line,
-                "side": match comment.side {
-                    DiffSide::Old => "LEFT",
-                    DiffSide::New => "RIGHT",
-                },
+                "side": review_side(comment.side),
                 "body": comment.body,
             })
         })
@@ -694,28 +702,74 @@ pub fn comment_input(body: &str) -> Value {
     json!({ "body": body })
 }
 
-pub fn conversation_args(_owner_repo: &str, _number: u64) -> Vec<String> {
-    todo!()
+pub fn conversation_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        &format!("repos/{owner_repo}/issues/{number}/comments?per_page={CONVERSATION_LIMIT}"),
+    ])
 }
 
-pub fn parse_conversation(_json: &str) -> Result<Vec<Comment>> {
-    todo!()
+pub fn parse_conversation(json: &str) -> Result<Vec<Comment>> {
+    let comments: Vec<IssueCommentJson> = serde_json::from_str(json).context("read gh output")?;
+    Ok(comments
+        .into_iter()
+        .map(|comment| Comment {
+            author: login(comment.user),
+            body: comment.body,
+            created_at: comment.created_at,
+        })
+        .collect())
 }
 
-pub fn line_comment_args(_owner_repo: &str, _number: u64) -> Vec<String> {
-    todo!()
+pub fn line_comment_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{owner_repo}/pulls/{number}/comments"),
+        "--input",
+        "-",
+    ])
 }
 
-pub fn line_comment_input(_comment: &DraftComment, _commit_id: &str) -> Value {
-    todo!()
+pub fn line_comment_input(comment: &DraftComment, commit_id: &str) -> Value {
+    json!({
+        "body": comment.body,
+        "commit_id": commit_id,
+        "path": comment.path,
+        "line": comment.line,
+        "side": review_side(comment.side),
+    })
 }
 
 pub fn thread_reply_args() -> Vec<String> {
-    todo!()
+    owned(&["api", "graphql", "--input", "-"])
 }
 
-pub fn thread_reply_input(_thread_id: &str, _body: &str) -> Value {
-    todo!()
+pub fn thread_reply_input(thread_id: &str, body: &str) -> Value {
+    json!({
+        "query": THREAD_REPLY_MUTATION,
+        "variables": { "threadId": thread_id, "body": body },
+    })
+}
+
+pub fn head_commit_args(number: u64) -> Vec<String> {
+    owned(&[
+        "pr",
+        "view",
+        &number.to_string(),
+        "--json",
+        "headRefOid",
+        "--jq",
+        ".headRefOid",
+    ])
+}
+
+fn review_side(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Old => "LEFT",
+        DiffSide::New => "RIGHT",
+    }
 }
 
 fn search_query(owner_repo: &str, filter: &str) -> String {
@@ -742,6 +796,12 @@ impl GitHub {
     fn gh(&self, args: &[String]) -> Result<String> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         cli::run("gh", &args, &self.repo).map_err(with_scope_hint)
+    }
+
+    fn gh_with_input(&self, args: &[String], input: &Value) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        cli::run_with_input("gh", &args, &self.repo, Some(&input.to_string()))
+            .map_err(with_scope_hint)
     }
 
     fn graphql(&self, query: &str, extra: &[(&'static str, Value)]) -> Result<String> {
@@ -858,29 +918,30 @@ impl Provider for GitHub {
         format!("pull/{number}/head")
     }
 
-    fn conversation(&self, _number: u64) -> Result<Vec<Comment>> {
-        todo!()
+    fn conversation(&self, number: u64) -> Result<Vec<Comment>> {
+        parse_conversation(&self.gh(&conversation_args(&self.owner_repo()?, number))?)
     }
 
-    fn comment_on_merge_request(&self, _number: u64, _body: &str) -> Result<()> {
-        todo!()
+    fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()> {
+        let args = issue_comment_args(&self.owner_repo()?, number);
+        self.gh_with_input(&args, &comment_input(body)).map(drop)
     }
 
-    fn comment_on_line(&self, _number: u64, _comment: &DraftComment) -> Result<()> {
-        todo!()
+    fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()> {
+        let commit_id = self.gh(&head_commit_args(number))?;
+        let args = line_comment_args(&self.owner_repo()?, number);
+        self.gh_with_input(&args, &line_comment_input(comment, commit_id.trim()))
+            .map(drop)
     }
 
-    fn reply_to_thread(&self, _number: u64, _thread_id: &str, _body: &str) -> Result<()> {
-        todo!()
+    fn reply_to_thread(&self, _number: u64, thread_id: &str, body: &str) -> Result<()> {
+        self.gh_with_input(&thread_reply_args(), &thread_reply_input(thread_id, body))
+            .map(drop)
     }
 
     fn comment_on_issue(&self, id: u64, body: &str) -> Result<()> {
         let args = issue_comment_args(&self.owner_repo()?, id);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let input = comment_input(body).to_string();
-        cli::run_with_input("gh", &args, &self.repo, Some(&input))
-            .map_err(with_scope_hint)
-            .map(drop)
+        self.gh_with_input(&args, &comment_input(body)).map(drop)
     }
 }
 
