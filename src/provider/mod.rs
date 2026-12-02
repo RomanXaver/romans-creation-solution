@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::git::Repo;
@@ -212,6 +212,40 @@ pub trait Provider: Send + Sync {
     fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()>;
     fn reply_to_thread(&self, number: u64, thread_id: &str, body: &str) -> Result<()>;
     fn comment_on_issue(&self, id: u64, body: &str) -> Result<()>;
+    fn create_merge_request(
+        &self,
+        source: &str,
+        target: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<CreatedMergeRequest>;
+    fn merge_when_ready(&self, number: u64) -> Result<()>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedMergeRequest {
+    pub number: u64,
+    pub url: String,
+}
+
+pub(crate) fn parse_created_number(stdout: &str) -> Result<u64> {
+    Ok(parse_created_merge_request(stdout)?.number)
+}
+
+pub(crate) fn parse_created_merge_request(stdout: &str) -> Result<CreatedMergeRequest> {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with("http"))
+        .find_map(|url| {
+            let number = url.rsplit('/').next()?.parse().ok()?;
+            Some(CreatedMergeRequest {
+                number,
+                url: url.to_string(),
+            })
+        })
+        .with_context(|| format!("no link to the created item in: {}", stdout.trim()))
 }
 
 pub(crate) const RECENT_DAYS: u64 = 14;

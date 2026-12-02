@@ -6,10 +6,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    Board, BoardMove, CLOSED_COLUMN, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label,
-    MergeRequest, MrState, OPEN_COLUMN, Pipeline, Provider, ProviderKind, RECENT_DAYS,
-    ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago, matching_column, normalize_color,
-    origin, owned, parse_remote, verdict_outcome,
+    Board, BoardMove, CLOSED_COLUMN, Comment, CreatedMergeRequest, DiffSide, DraftComment, Issue,
+    IssueDetail, Label, MergeRequest, MrState, OPEN_COLUMN, Pipeline, Provider, ProviderKind,
+    RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago, matching_column,
+    normalize_color, origin, owned, parse_created_merge_request, parse_remote, verdict_outcome,
 };
 
 const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft conflicts
@@ -522,6 +522,39 @@ pub fn mark_ready_args(number: u64) -> Vec<String> {
     owned(&["mr", "update", &number.to_string(), "--ready"])
 }
 
+pub fn create_merge_request_args(
+    source: &str,
+    target: &str,
+    title: &str,
+    body: &str,
+) -> Vec<String> {
+    owned(&[
+        "mr",
+        "create",
+        "--source-branch",
+        source,
+        "--target-branch",
+        target,
+        "--title",
+        title,
+        "--description",
+        body,
+        "--remove-source-branch",
+        "--yes",
+    ])
+}
+
+pub fn merge_when_ready_args(number: u64) -> Vec<String> {
+    owned(&[
+        "mr",
+        "merge",
+        &number.to_string(),
+        "--auto-merge",
+        "--remove-source-branch",
+        "--yes",
+    ])
+}
+
 pub fn general_note(verdict: ReviewVerdict, body: &str) -> String {
     let body = body.trim();
     if verdict != ReviewVerdict::RequestChanges {
@@ -899,6 +932,22 @@ impl Provider for GitLab {
     fn comment_on_issue(&self, id: u64, body: &str) -> Result<()> {
         self.glab_with_input(&issue_note_args(id), &note_input(body))
             .map(drop)
+    }
+
+    fn create_merge_request(
+        &self,
+        source: &str,
+        target: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<CreatedMergeRequest> {
+        parse_created_merge_request(
+            &self.glab(&create_merge_request_args(source, target, title, body))?,
+        )
+    }
+
+    fn merge_when_ready(&self, number: u64) -> Result<()> {
+        self.glab(&merge_when_ready_args(number)).map(drop)
     }
 }
 

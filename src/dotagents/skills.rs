@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::frontmatter;
 use crate::files::file_name;
 use crate::store::{read_dir_optional, read_optional, write_atomic};
+
+const SKILLS: &str = "skills";
+const SKILL_FILE: &str = "SKILL.md";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -14,7 +17,7 @@ pub struct Skill {
 }
 
 pub fn list_skills(agents_dir: &Path) -> Result<Vec<Skill>> {
-    let dir = agents_dir.join("skills");
+    let dir = agents_dir.join(SKILLS);
     let Some(entries) = read_dir_optional(&dir)? else {
         return Ok(Vec::new());
     };
@@ -26,7 +29,7 @@ pub fn list_skills(agents_dir: &Path) -> Result<Vec<Skill>> {
         if !folder.is_dir() {
             continue;
         }
-        let path = folder.join("SKILL.md");
+        let path = folder.join(SKILL_FILE);
         let Some(text) = read_optional(&path)? else {
             continue;
         };
@@ -43,6 +46,39 @@ pub fn list_skills(agents_dir: &Path) -> Result<Vec<Skill>> {
 
 pub fn write_skill(path: &Path, text: &str) -> Result<()> {
     write_atomic(path, text.as_bytes())
+}
+
+pub fn create_skill(agents_dir: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(
+        is_skill_name(name),
+        "a skill name uses only a-z, 0-9 and '-', and does not start or end with '-': {name:?}"
+    );
+    let folder = agents_dir.join(SKILLS).join(name);
+    if folder.exists() {
+        bail!("a skill named {name} already exists");
+    }
+    let path = folder.join(SKILL_FILE);
+    write_atomic(
+        &path,
+        format!("---\nname: {name}\ndescription: \n---\n\n# {name}\n").as_bytes(),
+    )?;
+    Ok(path)
+}
+
+pub fn delete_skill(skill_md: &Path) -> Result<()> {
+    let folder = skill_md
+        .parent()
+        .with_context(|| format!("{} has no skill folder", skill_md.display()))?;
+    std::fs::remove_dir_all(folder).with_context(|| format!("delete {}", folder.display()))
+}
+
+fn is_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 #[cfg(test)]
