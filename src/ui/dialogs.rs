@@ -201,7 +201,7 @@ pub fn open_delete_dialog(
 const CLEAN_UP_DELETES: [&str; 6] = [
     "The worktree folder",
     "The local branch and the remote branch",
-    "The open merge request (it is closed)",
+    "The open merge request, if there is one (it is closed)",
     "The plan and review files",
     "The agent sessions",
     "The task",
@@ -231,29 +231,42 @@ pub fn clean_up_lines(unsaved: &Result<UnsavedWork, String>, default_branch: &st
         warnings
             .into_iter()
             .filter(|(count, _)| *count > 0)
-            .map(|(count, label)| format!("Warning: {label}: {count}")),
+            .map(|(count, label)| format!("{label}: {count}")),
     );
     lines
 }
 
 pub fn open_clean_up_dialog(
     task_title: String,
+    column: String,
     lines: Vec<String>,
     window: &mut Window,
     cx: &mut App,
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let on_confirm = Rc::new(on_confirm);
+    let (deleted, warnings): (Vec<String>, Vec<String>) = lines
+        .into_iter()
+        .partition(|line| CLEAN_UP_DELETES.contains(&line.as_str()));
+    let rows = |lines: &[String]| {
+        lines
+            .iter()
+            .map(|line| div().text_sm().child(line.clone()))
+            .collect::<Vec<_>>()
+    };
     window.open_dialog(cx, move |dialog, _, _| {
         let on_confirm = on_confirm.clone();
         dialog
-            .title(format!("Move \u{201c}{task_title}\u{201d} back to Open?"))
+            .title(format!("Move \u{201c}{task_title}\u{201d} to {column}?"))
             .w(px(520.))
             .child(
                 v_flex()
                     .gap_2()
                     .child("This deletes for good:")
-                    .children(lines.iter().map(|line| div().text_sm().child(line.clone()))),
+                    .children(rows(&deleted))
+                    .when(!warnings.is_empty(), |this| {
+                        this.child("Warning:").children(rows(&warnings))
+                    }),
             )
             .footer(cancel_ok_footer(
                 Button::new("clean-up").label("Delete and move").danger(),

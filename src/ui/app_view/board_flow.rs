@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use gpui_kit::component::WindowExt as _;
@@ -18,18 +18,15 @@ use crate::{paths, worktree};
 struct CleanUp {
     task: TaskId,
     branch: Option<String>,
+    worktree: PathBuf,
     paths: StagePaths,
 }
 
-fn remove_remote_work(repo: &Path, branch: Option<&str>) -> Result<()> {
-    let Some(branch) = branch else {
-        return Ok(());
-    };
-    let provider = provider::for_repo(repo)?;
-    if let Some(number) = provider.open_merge_request_number(branch)? {
-        provider.close_merge_request(number)?;
-    }
-    worktree::delete_remote_branch(repo, branch)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Claim {
+    AssignAndMove,
+    Assign,
+    AssignAndShow,
 }
 
 impl AppView {
@@ -37,15 +34,25 @@ impl AppView {
         &mut self,
         workspace: WorkspaceId,
         issue: Issue,
+        claim: Claim,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(task) = state::task_for_issue(&self.state, workspace, issue.id) {
+        let branch = provider::issue_branch(issue.id, &issue.title);
+        if let Some(task) =
+            state::task_for_issue_or_branch(&self.state, workspace, issue.id, &branch)
+        {
             self.select(Selection::Task(workspace, task), window, cx);
             return;
         }
-        let branch = provider::issue_branch(issue.id, &issue.title);
-        self.create_feature_task(workspace, issue.title, branch, Some(issue.id), window, cx);
+        self.create_feature_task(
+            workspace,
+            issue.title,
+            branch,
+            Some((issue.id, claim)),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn drop_issue(
@@ -62,11 +69,26 @@ impl AppView {
         };
         let branch = provider::issue_branch(issue.id, &issue.title);
         let path = worktree::feature_worktree_path(&paths::worktrees_root(), &repo, &branch);
-        if self.worktree_busy.contains(&path) {
+        let task = state::task_for_issue(&self.state, workspace, issue.id);
+        let task_worktree = task
+            .and_then(|task| state::find_task(&self.state, task))
+            .map(|(_, target)| target.worktree.clone());
+        if self.worktree_busy.contains(&path)
+            || task_worktree.is_some_and(|worktree| self.worktree_busy.contains(&worktree))
+        {
             return;
         }
-        let has_task = state::task_for_issue(&self.state, workspace, issue.id).is_some();
-        match provider::drop_action(columns, &issue.column, &to, has_task) {
+        let has_task = task.is_some();
+        let action = match provider::drop_action(columns, &issue.column, &to, has_task) {
+            DropAction::Start
+                if state::task_for_issue_or_branch(&self.state, workspace, issue.id, &branch)
+                    .is_some() =>
+            {
+                DropAction::Move
+            }
+            action => action,
+        };
+        match action {
             DropAction::Stay => {}
             DropAction::CleanUp => self.open_clean_up(workspace, issue, to, window, cx),
             DropAction::Move => self.move_issue_to_column(
@@ -77,14 +99,23 @@ impl AppView {
                 window,
                 cx,
             ),
-            DropAction::Start => self.move_issue_to_column(
-                workspace,
-                issue.clone(),
-                to,
-                move |this, window, cx| this.start_issue_task(workspace, issue, window, cx),
-                window,
-                cx,
-            ),
+            DropAction::Start => {
+                let claim = if provider::can_start_task(&issue.column) {
+                    Claim::AssignAndShow
+                } else {
+                    Claim::Assign
+                };
+                self.move_issue_to_column(
+                    workspace,
+                    issue.clone(),
+                    to,
+                    move |this, window, cx| {
+                        this.start_issue_task(workspace, issue, claim, window, cx)
+                    },
+                    window,
+                    cx,
+                )
+            }
         }
     }
 
@@ -111,23 +142,37 @@ impl AppView {
         let clean_up = CleanUp {
             task,
             branch: target.branch.clone(),
+            worktree: worktree_path.clone(),
             paths,
         };
         let check = cx.background_spawn(async move {
-            let unsaved = worktree::unsaved_work(&repo_path, &worktree_path)
-                .map_err(|err| format!("{err:#}"));
+            let unsaved = worktree::unsaved_work(&repo_path, &worktree_path).map_err(|err| {
+                log::warn!(
+                    "could not check for unsaved work in {}: {err:#}",
+                    worktree_path.display()
+                );
+                format!("{err:#}")
+            });
             dialogs::clean_up_lines(&unsaved, &worktree::default_branch(&repo_path))
         });
         cx.spawn_in(window, async move |this, cx| {
             let lines = check.await;
             let _ = this.update_in(cx, |_, window, cx| {
                 let view = cx.entity();
-                dialogs::open_clean_up_dialog(title, lines, window, cx, move |window, cx| {
-                    let (issue, to, clean_up) = (issue.clone(), to.clone(), clean_up.clone());
-                    view.update(cx, |this, cx| {
-                        this.clean_up_issue(workspace, issue, to, clean_up, window, cx)
-                    });
-                });
+                let column = to.clone();
+                dialogs::open_clean_up_dialog(
+                    title,
+                    column,
+                    lines,
+                    window,
+                    cx,
+                    move |window, cx| {
+                        let (issue, to, clean_up) = (issue.clone(), to.clone(), clean_up.clone());
+                        view.update(cx, |this, cx| {
+                            this.clean_up_issue(workspace, issue, to, clean_up, window, cx)
+                        });
+                    },
+                );
             });
         })
         .detach();
@@ -145,25 +190,35 @@ impl AppView {
         let Some((repo_path, _)) = self.workspace_repo(workspace) else {
             return;
         };
-        let id = issue.id;
+        if !self.worktree_busy.insert(clean_up.worktree.clone()) {
+            self.refresh_board(workspace, window, cx);
+            return;
+        }
+        let (id, from) = (issue.id, issue.column);
         if let Some(board) = self.boards.get(&workspace) {
             board.update(cx, |board, cx| board.place(id, &to, cx));
         }
         let branch = clean_up.branch.clone();
-        let removal =
-            cx.background_spawn(async move { remove_remote_work(&repo_path, branch.as_deref()) });
+        let removal = cx.background_spawn(async move {
+            let provider = provider::for_repo(&repo_path)?;
+            let issue_move = provider::IssueMove {
+                id,
+                from: &from,
+                to: &to,
+            };
+            provider::remove_remote_work(
+                provider.as_ref(),
+                branch.as_deref(),
+                issue_move,
+                |branch| worktree::delete_remote_branch(&repo_path, branch),
+            )
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = removal.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(()) => this.move_issue_to_column(
-                    workspace,
-                    issue,
-                    to,
-                    move |this, window, cx| this.delete_cleaned_up(workspace, clean_up, window, cx),
-                    window,
-                    cx,
-                ),
+                Ok(()) => this.delete_cleaned_up(workspace, clean_up, window, cx),
                 Err(err) => {
+                    this.worktree_busy.remove(&clean_up.worktree);
                     notify_error(
                         format!("Could not clean up issue #{id}: {err:#}"),
                         window,
@@ -183,13 +238,25 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let paths = clean_up.paths;
+        let CleanUp {
+            task,
+            worktree,
+            paths,
+            ..
+        } = clean_up;
+        if state::find_task(&self.state, task).is_none() {
+            self.worktree_busy.remove(&worktree);
+            self.refresh_board(workspace, window, cx);
+            return;
+        }
+        let failed_worktree = worktree.clone();
         self.delete(
             workspace,
-            clean_up.task,
+            task,
             window,
             cx,
             move |this, window, cx| {
+                this.worktree_busy.remove(&worktree);
                 if let Err(err) = flow::delete_task_files(&paths) {
                     notify_error(
                         format!("Could not delete the task files: {err:#}"),
@@ -197,6 +264,17 @@ impl AppView {
                         cx,
                     );
                 }
+                this.refresh_board(workspace, window, cx);
+            },
+            move |this, err, window, cx| {
+                this.worktree_busy.remove(&failed_worktree);
+                notify_error(
+                    format!(
+                        "Could not remove the worktree: {err:#}. Use Delete on the task in the sidebar to finish."
+                    ),
+                    window,
+                    cx,
+                );
                 this.refresh_board(workspace, window, cx);
             },
         );
@@ -252,7 +330,7 @@ impl AppView {
             let result = creation.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(issue) => {
-                    this.start_issue_task(workspace, issue, window, cx);
+                    this.start_issue_task(workspace, issue, Claim::AssignAndMove, window, cx);
                     this.refresh_board(workspace, window, cx);
                 }
                 Err(err) => {
@@ -267,27 +345,35 @@ impl AppView {
         &mut self,
         workspace: WorkspaceId,
         id: u64,
+        claim: Claim,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((repo_path, _)) = self.workspace_repo(workspace) else {
             return;
         };
-        let claim = cx.background_spawn(async move {
+        let claiming = cx.background_spawn(async move {
             let provider = provider::for_repo(&repo_path)?;
             provider.assign_to_me(id)?;
-            provider.move_issue(id, BoardMove::InProgress)
+            if claim == Claim::AssignAndMove {
+                provider.move_issue(id, BoardMove::InProgress)?;
+            }
+            anyhow::Ok(())
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = claim.await;
+            let result = claiming.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => this.refresh_board(workspace, window, cx),
                 Err(err) => {
-                    notify_error(
-                        format!("Could not assign issue #{id} and move it to in progress: {err:#}"),
-                        window,
-                        cx,
-                    );
+                    let message = match claim {
+                        Claim::AssignAndMove => {
+                            format!("Could not assign issue #{id} and move it to in progress")
+                        }
+                        Claim::Assign | Claim::AssignAndShow => {
+                            format!("Could not assign issue #{id}")
+                        }
+                    };
+                    notify_error(format!("{message}: {err:#}"), window, cx);
                     this.refresh_board(workspace, window, cx);
                 }
             });
@@ -561,7 +647,7 @@ impl AppView {
         workspace: WorkspaceId,
         title: String,
         branch: String,
-        issue: Option<u64>,
+        issue: Option<(u64, Claim)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -569,7 +655,8 @@ impl AppView {
             return;
         };
         let path = worktree::feature_worktree_path(&paths::worktrees_root(), &repo, &branch);
-        let task = state::new_feature_task(title, branch.clone(), path.clone(), issue);
+        let task =
+            state::new_feature_task(title, branch.clone(), path.clone(), issue.map(|(id, _)| id));
         self.add_task_in_background(
             workspace,
             task,
@@ -578,8 +665,12 @@ impl AppView {
                     .map(worktree::FeatureWorktree::runs_setup)
             },
             move |this, task, window, cx| {
-                if let Some(id) = issue {
-                    this.claim_issue(workspace, id, window, cx);
+                if let Some((id, claim)) = issue {
+                    this.claim_issue(workspace, id, claim, window, cx);
+                    if claim == Claim::AssignAndShow {
+                        this.select(Selection::Task(workspace, task), window, cx);
+                        this.set_view(View::Agent, window, cx);
+                    }
                     this.start_stage(workspace, task, window, cx);
                 }
             },

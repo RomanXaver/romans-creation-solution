@@ -1,4 +1,6 @@
 mod board_flow;
+
+use board_flow::Claim;
 mod review_flow;
 mod stage_flow;
 mod update_flow;
@@ -499,9 +501,13 @@ impl AppView {
             &board,
             window,
             move |this, _, event, window, cx| match event {
-                BoardEvent::StartTask(issue) => {
-                    this.start_issue_task(workspace, issue.clone(), window, cx)
-                }
+                BoardEvent::StartTask(issue) => this.start_issue_task(
+                    workspace,
+                    issue.clone(),
+                    Claim::AssignAndMove,
+                    window,
+                    cx,
+                ),
                 BoardEvent::NewTask => this.open_new_task(workspace, window, cx),
                 BoardEvent::Move { issue, to, columns } => {
                     this.drop_issue(workspace, issue.clone(), to.clone(), columns, window, cx)
@@ -823,6 +829,7 @@ impl AppView {
             window,
             cx,
             move |this, window, cx| this.archive(workspace, task, window, cx),
+            notify_removal_failed,
         );
     }
 
@@ -839,7 +846,14 @@ impl AppView {
         let view = cx.entity();
         dialogs::open_delete_dialog(target.title.clone(), window, cx, move |window, cx| {
             view.update(cx, |this, cx| {
-                this.delete(workspace, task, window, cx, |_, _, _| {})
+                this.delete(
+                    workspace,
+                    task,
+                    window,
+                    cx,
+                    |_, _, _| {},
+                    notify_removal_failed,
+                )
             });
         });
     }
@@ -851,6 +865,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
         on_deleted: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_failed: impl FnOnce(&mut Self, anyhow::Error, &mut Window, &mut Context<Self>) + 'static,
     ) {
         self.remove_task_files(
             task,
@@ -877,6 +892,7 @@ impl AppView {
                 this.changed(window, cx);
                 on_deleted(this, window, cx);
             },
+            on_failed,
         );
     }
 
@@ -887,6 +903,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
         on_removed: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_failed: impl FnOnce(&mut Self, anyhow::Error, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let Some((repo_path, target)) = state::find_task(&self.state, task)
             .map(|(workspace, target)| (workspace.repo_path.clone(), target))
@@ -910,11 +927,7 @@ impl AppView {
                 }
                 Err(err) => {
                     this.reattach_task(task, cx);
-                    notify_error(
-                        format!("Could not remove the worktree: {err:#}"),
-                        window,
-                        cx,
-                    );
+                    on_failed(this, err, window, cx);
                 }
             });
         })
@@ -1245,6 +1258,19 @@ impl Render for AppView {
             )
             .child(status_bar)
     }
+}
+
+fn notify_removal_failed(
+    _: &mut AppView,
+    err: anyhow::Error,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) {
+    notify_error(
+        format!("Could not remove the worktree: {err:#}"),
+        window,
+        cx,
+    );
 }
 
 #[cfg(test)]

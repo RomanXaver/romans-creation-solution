@@ -508,13 +508,6 @@ fn list_label_fields(target: Option<&str>, lists: &BoardLists) -> Vec<String> {
     fields
 }
 
-pub fn move_issue_args(id: u64, to: BoardMove, lists: &BoardLists) -> Option<Vec<String>> {
-    let target = matching_column(&lists.labels, to)?;
-    let mut args = update_issue_args(id);
-    args.extend(list_label_fields(Some(target), lists));
-    Some(args)
-}
-
 pub fn move_to_column_args(id: u64, change: &ColumnChange, lists: &BoardLists) -> Vec<String> {
     let mut args = update_issue_args(id);
     if change.close {
@@ -809,6 +802,12 @@ impl GitLab {
         board_lists_or_default(self.get(&format!("{PROJECT}/boards")))
     }
 
+    fn move_on_board(&self, id: u64, closed: bool, to: &str, lists: &BoardLists) -> Result<()> {
+        let change = column_change(closed, to);
+        self.glab(&move_to_column_args(id, &change, lists))
+            .map(drop)
+    }
+
     fn graphql(&self, query: &str, extra: &[(&str, &str)]) -> Result<Vec<MergeRequest>> {
         let path = parse_remote(&origin(&self.repo)?).path;
         let mut args = owned(&[
@@ -875,14 +874,15 @@ impl Provider for GitLab {
     }
 
     fn move_issue(&self, id: u64, to: BoardMove) -> Result<()> {
-        let Some(args) = move_issue_args(id, to, &self.board_lists()?) else {
+        let lists = self.board_lists()?;
+        let Some(column) = matching_column(&lists.labels, to) else {
             log::info!(
                 "not moving issue #{id}: the board has no list for {}",
                 to.title()
             );
             return Ok(());
         };
-        self.glab(&args).map(drop)
+        self.move_on_board(id, false, column, &lists)
     }
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
@@ -994,9 +994,7 @@ impl Provider for GitLab {
     }
 
     fn move_to_column(&self, id: u64, from: &str, to: &str) -> Result<()> {
-        let change = column_change(from == CLOSED_COLUMN, to);
-        self.glab(&move_to_column_args(id, &change, &self.board_lists()?))
-            .map(drop)
+        self.move_on_board(id, from == CLOSED_COLUMN, to, &self.board_lists()?)
     }
 
     fn close_merge_request(&self, number: u64) -> Result<()> {
@@ -1355,10 +1353,15 @@ mod tests {
         );
     }
 
+    fn board_move_args(to: BoardMove, lists: &BoardLists) -> Option<Vec<String>> {
+        let column = matching_column(&lists.labels, to)?;
+        Some(move_to_column_args(7, &column_change(false, column), lists))
+    }
+
     #[test]
     fn moving_adds_the_target_list_label_and_removes_only_the_other_list_labels() {
         assert_eq!(
-            move_issue_args(7, BoardMove::ReadyToReview, &board_lists()).unwrap(),
+            board_move_args(BoardMove::ReadyToReview, &board_lists()).unwrap(),
             [
                 "api",
                 "--method",
@@ -1381,7 +1384,7 @@ mod tests {
         let lists = parse_board_lists(board).unwrap();
 
         assert_eq!(
-            move_issue_args(7, BoardMove::ReadyToReview, &lists).unwrap(),
+            board_move_args(BoardMove::ReadyToReview, &lists).unwrap(),
             [
                 "api",
                 "--method",
@@ -1402,7 +1405,7 @@ mod tests {
         let lists = parse_board_lists(board).unwrap();
 
         assert_eq!(
-            move_issue_args(7, BoardMove::InProgress, &lists).unwrap(),
+            board_move_args(BoardMove::InProgress, &lists).unwrap(),
             [
                 "api",
                 "--method",
@@ -1417,14 +1420,14 @@ mod tests {
     #[test]
     fn a_board_without_a_fitting_list_builds_no_move() {
         assert_eq!(
-            move_issue_args(7, BoardMove::InProgress, &parse_board_lists("[]").unwrap()),
+            board_move_args(BoardMove::InProgress, &parse_board_lists("[]").unwrap()),
             None
         );
         let review_only = r#"[{"hide_backlog_list": false, "hide_closed_list": false,
             "lists": [{"label": {"name": "review"}, "position": 0, "list_type": "label"}]}]"#;
         let lists = parse_board_lists(review_only).unwrap();
 
-        assert_eq!(move_issue_args(7, BoardMove::InProgress, &lists), None);
+        assert_eq!(board_move_args(BoardMove::InProgress, &lists), None);
     }
 
     fn three_lists() -> BoardLists {
@@ -1940,6 +1943,14 @@ mod tests {
         assert_eq!(parse_open_merge_request_number("[]").unwrap(), None);
         assert_eq!(
             parse_open_merge_request_number(r#"[{"iid":12}]"#).unwrap(),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn open_merge_request_number_takes_the_first_listed_mr() {
+        assert_eq!(
+            parse_open_merge_request_number(r#"[{"iid":12},{"iid":34}]"#).unwrap(),
             Some(12)
         );
     }

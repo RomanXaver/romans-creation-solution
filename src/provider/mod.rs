@@ -95,12 +95,22 @@ pub fn drop_action(columns: &[String], from: &str, to: &str, has_task: bool) -> 
             DropAction::Start
         };
     }
+    if to == CLOSED_COLUMN && has_task {
+        return DropAction::CleanUp;
+    }
     let position = |name: &str| columns.iter().position(|column| column == name);
-    let left_of_in_progress = position(to) < position(in_progress);
+    let Some(to_position) = position(to) else {
+        return DropAction::Move;
+    };
+    let left_of_in_progress = Some(to_position) < position(in_progress);
     if has_task && left_of_in_progress {
         return DropAction::CleanUp;
     }
     DropAction::Move
+}
+
+pub fn can_start_task(column: &str) -> bool {
+    column == OPEN_COLUMN || column == NO_STATUS_COLUMN
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +134,27 @@ pub fn column_change(closed: bool, to: &str) -> ColumnChange {
         close: false,
         set,
     }
+}
+
+pub struct IssueMove<'a> {
+    pub id: u64,
+    pub from: &'a str,
+    pub to: &'a str,
+}
+
+pub fn remove_remote_work(
+    provider: &dyn Provider,
+    branch: Option<&str>,
+    issue_move: IssueMove,
+    delete_branch: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    if let Some(branch) = branch {
+        if let Some(number) = provider.open_merge_request_number(branch)? {
+            provider.close_merge_request(number)?;
+        }
+        delete_branch(branch)?;
+    }
+    provider.move_to_column(issue_move.id, issue_move.from, issue_move.to)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -828,6 +859,47 @@ mod tests {
     }
 
     #[test]
+    fn a_task_dropped_on_closed_cleans_up_and_on_a_later_column_only_moves() {
+        let columns = board_columns();
+
+        for from in ["In Progress", "Review"] {
+            assert_eq!(
+                drop_action(&columns, from, "Closed", true),
+                DropAction::CleanUp,
+                "{from} -> Closed with a task"
+            );
+        }
+        assert_eq!(
+            drop_action(&columns, "In Progress", "Review", true),
+            DropAction::Move,
+            "In Progress -> Review with a task"
+        );
+    }
+
+    #[test]
+    fn a_task_can_be_started_only_from_open_or_no_status() {
+        for column in [OPEN_COLUMN, NO_STATUS_COLUMN] {
+            assert!(can_start_task(column), "{column}");
+        }
+        for column in ["Todo", "In Progress", "Review", CLOSED_COLUMN] {
+            assert!(!can_start_task(column), "{column}");
+        }
+    }
+
+    #[test]
+    fn a_drop_on_an_unknown_column_only_moves() {
+        let columns = board_columns();
+
+        for has_task in [false, true] {
+            assert_eq!(
+                drop_action(&columns, "In Progress", "Archive", has_task),
+                DropAction::Move,
+                "has_task {has_task}"
+            );
+        }
+    }
+
+    #[test]
     fn a_board_without_in_progress_never_starts_or_cleans_up() {
         let columns = labels(&["Open", "Blocked", "Closed"]);
 
@@ -1193,5 +1265,159 @@ mod tests {
             42
         );
         assert!(parse_created_number("done\n").is_err());
+    }
+
+    struct RecordingProvider {
+        calls: std::sync::Mutex<Vec<String>>,
+        fail_at: Option<&'static str>,
+    }
+
+    impl RecordingProvider {
+        fn new(fail_at: Option<&'static str>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail_at,
+            }
+        }
+
+        fn record(&self, call: &'static str) -> Result<()> {
+            self.calls.lock().unwrap().push(call.to_string());
+            if self.fail_at == Some(call) {
+                bail!("{call} failed");
+            }
+            Ok(())
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Provider for RecordingProvider {
+        fn kind(&self) -> ProviderKind {
+            unimplemented!()
+        }
+        fn board(&self) -> Result<Board> {
+            unimplemented!()
+        }
+        fn issue(&self, _: u64) -> Result<IssueDetail> {
+            unimplemented!()
+        }
+        fn create_issue(&self, _: &str, _: &str) -> Result<Issue> {
+            unimplemented!()
+        }
+        fn move_issue(&self, _: u64, _: BoardMove) -> Result<()> {
+            unimplemented!()
+        }
+        fn assign_to_me(&self, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
+            unimplemented!()
+        }
+        fn recently_merged(&self) -> Result<Vec<MergeRequest>> {
+            unimplemented!()
+        }
+        fn merge_request_for_branch(&self, _: &str) -> Result<Option<MergeRequest>> {
+            unimplemented!()
+        }
+        fn diff(&self, _: u64) -> Result<String> {
+            unimplemented!()
+        }
+        fn threads(&self, _: u64) -> Result<Vec<ReviewThread>> {
+            unimplemented!()
+        }
+        fn mark_ready(&self, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn submit_review(
+            &self,
+            _: u64,
+            _: ReviewVerdict,
+            _: &str,
+            _: &[DraftComment],
+        ) -> Result<ReviewOutcome> {
+            unimplemented!()
+        }
+        fn head_ref(&self, _: u64) -> String {
+            unimplemented!()
+        }
+        fn conversation(&self, _: u64) -> Result<Vec<Comment>> {
+            unimplemented!()
+        }
+        fn comment_on_merge_request(&self, _: u64, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn comment_on_line(&self, _: u64, _: &DraftComment) -> Result<()> {
+            unimplemented!()
+        }
+        fn reply_to_thread(&self, _: u64, _: &str, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn comment_on_issue(&self, _: u64, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn create_merge_request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<CreatedMergeRequest> {
+            unimplemented!()
+        }
+        fn merge_when_ready(&self, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn merge(&self, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn has_merge_request(&self, _: &str) -> Result<bool> {
+            unimplemented!()
+        }
+        fn move_to_column(&self, _: u64, _: &str, _: &str) -> Result<()> {
+            self.record("move issue")
+        }
+        fn close_merge_request(&self, _: u64) -> Result<()> {
+            self.record("close mr")
+        }
+        fn open_merge_request_number(&self, _: &str) -> Result<Option<u64>> {
+            self.record("find mr").map(|()| Some(7))
+        }
+    }
+
+    fn remote_cleanup(provider: &RecordingProvider) -> Result<()> {
+        let issue_move = IssueMove {
+            id: 7,
+            from: "Review",
+            to: "Open",
+        };
+        remove_remote_work(provider, Some("feat/7-x"), issue_move, |_| {
+            provider.record("delete branch")
+        })
+    }
+
+    #[test]
+    fn remote_cleanup_closes_the_mr_then_deletes_the_branch_then_moves_the_issue_to_open() {
+        let provider = RecordingProvider::new(None);
+
+        remote_cleanup(&provider).unwrap();
+
+        assert_eq!(
+            provider.calls(),
+            ["find mr", "close mr", "delete branch", "move issue"]
+        );
+    }
+
+    #[test]
+    fn remote_cleanup_stops_at_the_first_failure() {
+        let steps = ["find mr", "close mr", "delete branch", "move issue"];
+        for (index, step) in steps.iter().enumerate() {
+            let provider = RecordingProvider::new(Some(step));
+
+            assert!(remote_cleanup(&provider).is_err(), "{step} fails");
+
+            assert_eq!(provider.calls(), steps[..=index], "stops at {step}");
+        }
     }
 }

@@ -360,21 +360,23 @@ impl BoardView {
                 )
             })
             .children(label_chips(issue, cx))
-            .child(
-                h_flex()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Button::new("start-task")
-                            .label("Start task")
-                            .small()
-                            .primary()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(BoardEvent::StartTask(start.clone()))
-                            })),
-                    ),
-            );
+            .when(provider::can_start_task(&issue.column), |this| {
+                this.child(
+                    h_flex()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            Button::new("start-task")
+                                .label("Start task")
+                                .small()
+                                .primary()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(BoardEvent::StartTask(start.clone()))
+                                })),
+                        ),
+                )
+            });
         let description = if issue.body.trim().is_empty() {
             muted("No description", cx)
         } else {
