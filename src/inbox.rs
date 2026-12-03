@@ -69,6 +69,10 @@ fn task_kinds(
             InboxKind::PlanToApprove,
         ),
         (
+            in_stage(StageKind::Plan) && facts.stage_agent_stopped && !facts.has_plan,
+            InboxKind::PlanQuestion,
+        ),
+        (
             in_stage(StageKind::Review) && facts.open_findings > 0,
             InboxKind::FindingsToTriage,
         ),

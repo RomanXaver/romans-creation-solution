@@ -212,21 +212,16 @@ impl AppView {
     }
 
     pub(super) fn inbox_items(&self, cx: &App) -> Vec<InboxItem> {
-        let hub = self.hub.read(cx);
         let none = TaskFiles::default();
         inbox::collect(&self.state, &self.workflow, |task| {
-            let threads = hub.threads_for(task.id);
-            let any = |status: ThreadStatus| {
-                threads
-                    .iter()
-                    .any(|thread| thread.read(cx).record().status == status)
-            };
+            let threads = self.live_threads(task.id, cx);
+            let any = |status: ThreadStatus| threads.values().any(|found| *found == status);
             flow::task_facts(
                 task,
                 self.stage_files.get(&task.id).unwrap_or(&none),
                 any(ThreadStatus::WaitingForInput),
                 any(ThreadStatus::Done),
-                false,
+                flow::stage_agent_stopped(&self.workflow, task, &threads),
             )
         })
     }

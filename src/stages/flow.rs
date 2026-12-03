@@ -139,7 +139,13 @@ pub fn stage_agent_stopped(
     task: &Task,
     threads: &HashMap<ThreadId, ThreadStatus>,
 ) -> bool {
-    false
+    active_stage(workflow, task)
+        .and_then(|stage| {
+            thread_for_stage(&task.stage_state, &stage.name, |id| {
+                threads.contains_key(&id)
+            })
+        })
+        .is_some_and(|thread| threads[&thread] == ThreadStatus::Done)
 }
 
 pub fn can_rerun_review(
