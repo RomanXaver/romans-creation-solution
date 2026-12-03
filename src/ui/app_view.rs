@@ -32,7 +32,7 @@ use crate::model::{
     AppState, Selection, Task, TaskId, View, WindowGeometry, WorkspaceId, unix_now,
 };
 use crate::stages::checks::{CheckRuns, ChecksStatus};
-use crate::stages::flow::{self, TaskFiles};
+use crate::stages::flow::{self, PendingAuto, TaskFiles};
 use crate::stages::workflow::{Workflow, default_workflow, load_workflow};
 use crate::stages::{active_stage, diagram};
 use crate::terminal::TerminalPanel;
@@ -79,10 +79,11 @@ pub struct AppView {
     inbox: Option<Entity<InboxView>>,
     workflow: Workflow,
     stage_files: HashMap<TaskId, TaskFiles>,
+    stage_start_files: HashMap<TaskId, TaskFiles>,
     checks_status: HashMap<TaskId, ChecksStatus>,
     check_runs: CheckRuns,
-    pending_auto: HashSet<TaskId>,
-    auto_checks: HashSet<TaskId>,
+    pending_auto: PendingAuto,
+    auto_checks: PendingAuto,
     starting: HashSet<TaskId>,
     merged_offered: HashSet<TaskId>,
     review_busy: HashSet<(WorkspaceId, u64)>,
@@ -242,10 +243,11 @@ impl AppView {
             inbox: None,
             workflow,
             stage_files: HashMap::new(),
+            stage_start_files: HashMap::new(),
             checks_status: HashMap::new(),
             check_runs: CheckRuns::default(),
-            pending_auto: HashSet::new(),
-            auto_checks: HashSet::new(),
+            pending_auto: PendingAuto::default(),
+            auto_checks: PendingAuto::default(),
             starting: HashSet::new(),
             merged_offered: HashSet::new(),
             review_busy: HashSet::new(),
@@ -383,7 +385,7 @@ impl AppView {
             StageEvent::Move(step) => self.move_stage(workspace, task, step, window, cx),
             StageEvent::StartStage => self.start_stage(workspace, task, window, cx),
             StageEvent::RunChecks => {
-                self.auto_checks.remove(&task);
+                self.auto_checks.clear(task);
                 self.update_task(
                     workspace,
                     task,
@@ -640,10 +642,11 @@ impl AppView {
         self.stage_panels.remove(&task);
         self.workflows.remove(&task);
         self.stage_files.remove(&task);
+        self.stage_start_files.remove(&task);
         self.checks_status.remove(&task);
         self.check_runs.forget(task);
-        self.pending_auto.remove(&task);
-        self.auto_checks.remove(&task);
+        self.pending_auto.clear(task);
+        self.auto_checks.clear(task);
         self.gits.remove(&task);
         let editor = self.editors.remove(&task)?;
         editor.update(cx, |editor, cx| editor.shutdown(cx))

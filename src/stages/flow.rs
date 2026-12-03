@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::checks::ChecksStatus;
@@ -12,8 +12,8 @@ use super::{
 };
 use crate::agents::thread::{ThreadId, ThreadOptions, ThreadStatus};
 use crate::inbox::TaskFacts;
-use crate::model::{Task, TaskKind};
-use crate::provider;
+use crate::model::{Task, TaskId, TaskKind};
+use crate::provider::{self, MrState};
 use crate::worktree;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +71,23 @@ pub struct TaskFiles {
 impl TaskFiles {
     pub fn findings(&self) -> Option<&[Finding]> {
         self.findings.as_ref()?.as_deref().ok()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PendingAuto(HashSet<TaskId>);
+
+impl PendingAuto {
+    pub fn arm(&mut self, task: TaskId) {
+        self.0.insert(task);
+    }
+
+    pub fn take(&mut self, task: TaskId) -> bool {
+        self.0.remove(&task)
+    }
+
+    pub fn clear(&mut self, task: TaskId) {
+        self.0.remove(&task);
     }
 }
 
@@ -408,6 +425,28 @@ pub fn auto_step(
     AutoStep::SendCheckFailures
 }
 
+pub fn auto_step_since(
+    workflow: &Workflow,
+    task: &Task,
+    files: &TaskFiles,
+    at_start: &TaskFiles,
+) -> AutoStep {
+    let reviewing =
+        active_stage(workflow, task).is_some_and(|stage| stage_kind(stage) == StageKind::Review);
+    if reviewing && files.findings == at_start.findings {
+        return AutoStep::Wait;
+    }
+    auto_step(workflow, task, files, at_start.plan.as_deref())
+}
+
+pub fn arms_auto_step(task: &Task, turn_stage: &str, status: &ThreadStatus) -> bool {
+    task.stage.as_deref() == Some(turn_stage) && *status == ThreadStatus::Done
+}
+
+pub fn mr_opened(state: MrState) -> bool {
+    state == MrState::Open
+}
+
 pub fn checks_started_by_hand(state: &mut StageState) {
     state.check_retries = 0;
 }
@@ -515,18 +554,36 @@ pub fn go_back_to(workflow: &Workflow, task: &mut Task, stage: &str) -> bool {
         return false;
     }
     let undone = &workflow.stages[target..];
-    task.stage_state
+    let state = &mut task.stage_state;
+    state
         .approved
         .retain(|name| undone.iter().all(|step| &step.name != name));
-    let tdd = workflow
-        .stages
-        .iter()
-        .position(|step| stage_kind(step) == StageKind::Tdd);
-    if tdd.is_some_and(|tdd| target <= tdd) {
-        task.stage_state.check_retries = 0;
+    for step in undone {
+        match stage_kind(step) {
+            StageKind::Plan | StageKind::Mr => {}
+            StageKind::Tdd => {
+                state.checks = None;
+                state.check_retries = 0;
+            }
+            StageKind::Review => state.triage.clear(),
+        }
     }
     task.stage = Some(stage.to_string());
     true
+}
+
+pub fn stale_files_going_back(
+    workflow: &Workflow,
+    stage: &str,
+    paths: &StagePaths,
+) -> Vec<PathBuf> {
+    let Some(target) = workflow.stages.iter().position(|step| step.name == stage) else {
+        return Vec::new();
+    };
+    workflow.stages[target..]
+        .iter()
+        .filter_map(|step| stale_file(stage_kind(step), paths))
+        .collect()
 }
 
 pub fn skip_label(workflow: &Workflow, task: &Task) -> Option<String> {
@@ -1706,6 +1763,175 @@ mod tests {
         assert_eq!(task.stage_state.approved, ["Plan"]);
         assert_eq!(task.stage_state.check_retries, 0);
         assert_eq!(task.stage_state.threads, threads);
+    }
+
+    #[test]
+    fn going_back_clears_the_results_of_that_stage_and_every_later_one() {
+        let (mut task, _) = started("MR", ThreadStatus::Done);
+        task.stage_state.checks = Some(vec![check_result(true)]);
+        task.stage_state.check_retries = 2;
+        task.stage_state.triage = HashMap::from([("f1".to_string(), Triage::Skip)]);
+        task.stage_state.mr_number = Some(7);
+        let mut to_review = task.clone();
+
+        assert!(go_back_to(&default_workflow(), &mut to_review, "Review"));
+        assert!(go_back_to(&default_workflow(), &mut task, "TDD"));
+
+        assert_eq!(to_review.stage_state.checks, Some(vec![check_result(true)]));
+        assert_eq!(to_review.stage_state.check_retries, 2);
+        assert!(to_review.stage_state.triage.is_empty());
+        assert_eq!(to_review.stage_state.mr_number, Some(7));
+        assert_eq!(task.stage_state.checks, None);
+        assert_eq!(task.stage_state.check_retries, 0);
+        assert!(task.stage_state.triage.is_empty());
+        assert_eq!(task.stage_state.mr_number, Some(7));
+    }
+
+    #[test]
+    fn going_back_to_review_or_earlier_drops_the_review_file() {
+        let workflow = default_workflow();
+        let paths = paths();
+
+        for stage in ["Plan", "TDD", "Review"] {
+            assert_eq!(
+                stale_files_going_back(&workflow, stage, &paths),
+                std::slice::from_ref(&paths.review_file),
+                "{stage}"
+            );
+        }
+        assert!(stale_files_going_back(&workflow, "MR", &paths).is_empty());
+        assert!(stale_files_going_back(&workflow, "Deploy", &paths).is_empty());
+    }
+
+    #[test]
+    fn going_back_to_the_current_or_an_unknown_stage_is_refused() {
+        let mut task = task(Some("TDD"));
+        task.stage_state.approved = vec!["Plan".to_string()];
+        task.stage_state.check_retries = 2;
+        let before = task.clone();
+
+        for stage in ["TDD", "Deploy"] {
+            assert!(
+                !go_back_to(&default_workflow(), &mut task, stage),
+                "{stage}"
+            );
+        }
+
+        assert_eq!(task, before);
+    }
+
+    #[test]
+    fn the_last_stage_never_moves_on_by_itself() {
+        let mut task = task(Some("MR"));
+        task.stage_state.mr_number = Some(7);
+
+        let step = auto_step(&default_workflow(), &task, &TaskFiles::default(), None);
+
+        assert_eq!(step, AutoStep::Wait);
+    }
+
+    #[test]
+    fn a_blank_plan_does_not_move_on() {
+        let step = auto_step(
+            &default_workflow(),
+            &task(Some("Plan")),
+            &plan_file("  \n"),
+            None,
+        );
+
+        assert_eq!(step, AutoStep::Wait);
+    }
+
+    #[test]
+    fn green_checks_move_on_even_after_the_last_try() {
+        let step = auto_step(
+            &default_workflow(),
+            &tdd_with_checks(true, 3),
+            &TaskFiles::default(),
+            None,
+        );
+
+        assert_eq!(step, AutoStep::Advance);
+    }
+
+    #[test]
+    fn red_checks_outside_the_tdd_stage_wait() {
+        let mut task = tdd_with_checks(false, 0);
+        task.stage = Some("Review".to_string());
+
+        let step = auto_step(&default_workflow(), &task, &TaskFiles::default(), None);
+
+        assert_eq!(step, AutoStep::Wait);
+    }
+
+    #[test]
+    fn a_review_moves_on_only_once_its_findings_changed_since_the_start() {
+        let workflow = default_workflow();
+        let task = task(Some("Review"));
+        let written = review_file(Vec::new());
+
+        assert_eq!(
+            auto_step_since(&workflow, &task, &written, &TaskFiles::default()),
+            AutoStep::Advance
+        );
+        assert_eq!(
+            auto_step_since(&workflow, &task, &written, &written),
+            AutoStep::Wait
+        );
+    }
+
+    #[test]
+    fn a_plan_moves_on_only_once_it_changed_since_the_start() {
+        let workflow = default_workflow();
+        let task = task(Some("Plan"));
+        let written = plan_file("# Plan\n\n## WP1");
+
+        assert_eq!(
+            auto_step_since(&workflow, &task, &written, &TaskFiles::default()),
+            AutoStep::Advance
+        );
+        assert_eq!(
+            auto_step_since(&workflow, &task, &written, &written),
+            AutoStep::Wait
+        );
+    }
+
+    #[test]
+    fn only_a_finished_turn_of_the_active_stage_arms_the_auto_step() {
+        let task = task(Some("Review"));
+
+        assert!(arms_auto_step(&task, "Review", &ThreadStatus::Done));
+        for status in [
+            ThreadStatus::Idle,
+            ThreadStatus::Failed("boom".to_string()),
+            ThreadStatus::Working,
+        ] {
+            assert!(!arms_auto_step(&task, "Review", &status), "{status:?}");
+        }
+        assert!(!arms_auto_step(&task, "TDD", &ThreadStatus::Done));
+    }
+
+    #[test]
+    fn a_pending_auto_step_is_taken_once_and_only_after_arming() {
+        let task = TaskId::new();
+        let mut pending = PendingAuto::default();
+
+        assert!(!pending.take(task));
+
+        pending.arm(task);
+        assert!(pending.take(task));
+        assert!(!pending.take(task));
+
+        pending.arm(task);
+        pending.clear(task);
+        assert!(!pending.take(task));
+    }
+
+    #[test]
+    fn only_an_open_mr_counts_as_opened() {
+        assert!(mr_opened(MrState::Open));
+        assert!(!mr_opened(MrState::Closed));
+        assert!(!mr_opened(MrState::Merged));
     }
 
     #[test]

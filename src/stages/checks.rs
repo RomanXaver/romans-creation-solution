@@ -48,6 +48,7 @@ const CARGO_CHECKS: [&str; 3] = [
 const NODE_SCRIPTS: [&str; 3] = ["lint", "typecheck", "test"];
 const PYTEST_NO_TESTS: i32 = 5;
 const OUTPUT_LINES: usize = 60;
+const OUTPUT_BYTES: usize = 8192;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 const OUTPUT_DRAIN: Duration = Duration::from_secs(1);
@@ -308,7 +309,12 @@ fn check_passed(command: &str, status: ExitStatus) -> bool {
 
 fn last_lines(output: &str) -> String {
     let lines: Vec<&str> = output.lines().collect();
-    lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n")
+    let kept = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
+    let mut start = kept.len().saturating_sub(OUTPUT_BYTES);
+    while !kept.is_char_boundary(start) {
+        start += 1;
+    }
+    kept[start..].to_string()
 }
 
 pub fn docker_running() -> bool {
@@ -664,6 +670,17 @@ mod tests {
         assert_eq!(lines.len(), 60);
         assert_eq!(lines[0], "41");
         assert_eq!(lines[59], "100");
+    }
+
+    #[test]
+    fn output_keeps_only_the_last_bytes_of_a_very_long_line() {
+        let line = format!("{}end", "\u{e9}".repeat(OUTPUT_BYTES));
+
+        let kept = last_lines(&line);
+
+        assert!(kept.len() <= OUTPUT_BYTES, "{}", kept.len());
+        assert!(kept.len() >= OUTPUT_BYTES - 1, "{}", kept.len());
+        assert!(kept.ends_with("end"));
     }
 
     #[test]

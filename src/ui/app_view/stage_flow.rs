@@ -301,12 +301,15 @@ impl AppView {
             .findings()
             .map(<[Finding]>::to_vec)
             .filter(|_| reviewing);
-        let plan_before = self
-            .stage_files
-            .insert(task, files)
-            .and_then(|before| before.plan);
-        if self.pending_auto.remove(&task) {
-            self.run_auto_step(workspace, task, plan_before.as_deref(), window, cx);
+        let last_read = self.stage_files.insert(task, files);
+        if self.pending_auto.take(task) {
+            let at_start = self
+                .stage_start_files
+                .get(&task)
+                .cloned()
+                .or(last_read)
+                .unwrap_or_default();
+            self.run_auto_step(workspace, task, &at_start, window, cx);
         }
         if let Some(findings) = findings
             && self.add_review_drafts(workspace, task, &findings, cx)
@@ -346,15 +349,16 @@ impl AppView {
         let workspace = workspace.id;
         let kind = stage_kind(stage);
         let follow_up = flow::turn_follow_up(kind, &target.stage_state);
-        let armed = target.stage.as_deref() == Some(stage.name.as_str())
-            && self.thread_status(task, thread, cx) == Some(ThreadStatus::Done);
+        let armed = self
+            .thread_status(task, thread, cx)
+            .is_some_and(|status| flow::arms_auto_step(target, &stage.name, &status));
         if armed && matches!(kind, StageKind::Plan | StageKind::Review) {
-            self.pending_auto.insert(task);
+            self.pending_auto.arm(task);
         }
         match follow_up {
             TurnFollowUp::RunChecks => {
                 if armed {
-                    self.auto_checks.insert(task);
+                    self.auto_checks.arm(task);
                 }
                 self.update_task(workspace, task, |task| task.stage_state.checks = None, cx);
                 self.run_checks(workspace, task, window, cx);
@@ -373,7 +377,7 @@ impl AppView {
         &mut self,
         workspace: WorkspaceId,
         task: TaskId,
-        plan_before: Option<&str>,
+        at_start: &TaskFiles,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -382,7 +386,7 @@ impl AppView {
         };
         let none = TaskFiles::default();
         let files = self.stage_files.get(&task).unwrap_or(&none);
-        match flow::auto_step(&self.workflow, target, files, plan_before) {
+        match flow::auto_step_since(&self.workflow, target, files, at_start) {
             AutoStep::Advance => self.move_stage(workspace, task, StageMove::Next, window, cx),
             AutoStep::SendCheckFailures => self.send_check_failures(workspace, task, window, cx),
             AutoStep::Wait | AutoStep::Stop => {}
@@ -471,13 +475,50 @@ impl AppView {
         if !flow::go_back_to(&self.workflow, target, &stage) {
             return;
         }
+        let stale = self
+            .task_paths(task)
+            .map(|paths| flow::stale_files_going_back(&self.workflow, &stage, &paths))
+            .unwrap_or_default();
+        let files = self.stage_files.entry(task).or_default();
+        if !stale.is_empty() {
+            files.findings = None;
+        }
+        self.stage_start_files.insert(task, files.clone());
         self.stage_changed(task, cx);
-        self.refresh_stage_files(task, window, cx);
+        self.drop_stale_files(task, stale, window, cx);
         let thread = state::find_task(&self.state, task)
             .and_then(|(_, target)| self.stage_thread(target, &stage, cx));
         if let Some(thread) = &thread {
             self.show_stage_thread(task, thread, cx);
         }
+    }
+
+    fn drop_stale_files(
+        &mut self,
+        task: TaskId,
+        stale: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removal = cx.background_spawn(async move {
+            stale
+                .iter()
+                .try_for_each(|path| store::remove_if_present(path))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = removal.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Err(err) = result {
+                    notify_error(
+                        format!("Could not reset the review file: {err:#}"),
+                        window,
+                        cx,
+                    );
+                }
+                this.refresh_stage_files(task, window, cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn start_stage(
@@ -671,6 +712,8 @@ impl AppView {
         {
             files.findings = None;
         }
+        let at_start = self.stage_files.get(&task).cloned().unwrap_or_default();
+        self.stage_start_files.insert(task, at_start);
         let (fixes, review_reset) = (start.fixes, start.review_reset);
         self.update_task(
             workspace,
@@ -760,8 +803,9 @@ impl AppView {
                             |task| task.stage_state.checks = Some(results),
                             cx,
                         );
-                        if this.auto_checks.remove(&task) && this.in_stage(task, StageKind::Tdd) {
-                            this.run_auto_step(workspace, task, None, window, cx);
+                        if this.auto_checks.take(task) && this.in_stage(task, StageKind::Tdd) {
+                            let at_start = TaskFiles::default();
+                            this.run_auto_step(workspace, task, &at_start, window, cx);
                         }
                     }
                 }
@@ -895,14 +939,15 @@ impl AppView {
         let lookup = cx.background_spawn(async move {
             provider::for_repo(&repo_path)?.merge_request_for_branch(&branch)
         });
-        cx.spawn_in(window, async move |this, cx| match lookup.await {
-            Ok(Some(mr)) => {
-                let _ = this.update_in(cx, |this, window, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Some(mr)) if flow::mr_opened(mr.state) => {
                     this.mr_found(workspace, task, mr.number, window, cx)
-                });
-            }
-            Ok(None) => log::info!("no merge request yet for task {task:?}"),
-            Err(err) => log::warn!("could not look up the merge request: {err:#}"),
+                }
+                Ok(_) => log::info!("no open merge request yet for task {task:?}"),
+                Err(err) => log::warn!("could not look up the merge request: {err:#}"),
+            });
         })
         .detach();
     }

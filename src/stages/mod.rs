@@ -167,7 +167,8 @@ fn stage_instruction(stage: &StageConfig, ctx: &PromptContext) -> Option<String>
     match stage_kind(stage) {
         StageKind::Review => Some(format!(
             "Review the changes on this branch against {}. Fix every finding yourself without asking: \
-             make the fix, run the checks and commit it. Then write only the findings you could not fix as JSON to {} \
+             make the fix, run the checks and commit it. Do not stop at the decision gate and do not ask in chat: \
+             decide yourself, fix and commit the fixes. As the last action of your turn, write only the findings you could not fix as JSON to {} \
              (also in the {REVIEW_FILE_ENV} environment variable): \
              [{{\"id\":\"f1\",\"file\":\"src/x.rs\",\"line\":42,\"severity\":\"red|yellow|green\",\"title\":\"...\",\"body\":\"...\",\"fix\":\"...\"}}]. \
              If you fixed every finding, the list is empty. Write [] when there are no findings.",
@@ -194,8 +195,10 @@ fn stage_instruction(stage: &StageConfig, ctx: &PromptContext) -> Option<String>
         }),
         StageKind::Plan => ctx.artifact.as_ref().map(|path| {
             format!(
-                "Ask me about anything unclear and wait for my answers. Do not wait for plan approval. \
-                 When nothing is open, write the complete plan with its work packages. \
+                "Ask me about anything unclear and wait for my answers. Do not wait for plan approval: \
+                 this replaces the approval step of the `plan` skill. \
+                 Write the plan file only when no question is open. When no question is open, write the complete plan file, \
+                 including the Decisions and the work packages, as the last action of your turn. \
                  Write the plan to {}. Do not start implementing. End your turn once the plan is written.",
                 path.display()
             )
@@ -589,6 +592,31 @@ mod tests {
         assert!(prompt.contains("Fix every finding yourself"), "{prompt}");
         assert!(prompt.contains("could not fix"), "{prompt}");
         assert!(prompt.contains("/t/review.json"), "{prompt}");
+    }
+
+    #[test]
+    fn plan_prompt_writes_the_file_only_when_no_question_is_open() {
+        let prompt = first_prompt(&stage("Plan"), &context(Some(issue())));
+
+        assert!(
+            prompt.contains("Write the plan file only when no question is open"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("including the Decisions and the work packages"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn review_prompt_does_not_stop_at_the_decision_gate() {
+        let prompt = first_prompt(&stage("Review"), &context(Some(issue())));
+
+        assert!(
+            prompt.contains("Do not stop at the decision gate and do not ask in chat"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("fix and commit the fixes"), "{prompt}");
     }
 
     #[test]
