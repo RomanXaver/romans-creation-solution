@@ -107,6 +107,7 @@ impl InboxView {
 
 pub fn kind_label(kind: InboxKind) -> &'static str {
     match kind {
+        InboxKind::PlanQuestion => "Plan question",
         InboxKind::PlanToApprove => "Plan to approve",
         InboxKind::Permission => "Permission request",
         InboxKind::FindingsToTriage => "Findings to triage",

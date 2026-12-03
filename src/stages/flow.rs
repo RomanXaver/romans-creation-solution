@@ -134,6 +134,20 @@ pub fn stage_to_offer<'a>(
     stage_to_start(workflow, task)
 }
 
+pub fn stage_agent_stopped(
+    workflow: &Workflow,
+    task: &Task,
+    threads: &HashMap<ThreadId, ThreadStatus>,
+) -> bool {
+    active_stage(workflow, task)
+        .and_then(|stage| {
+            thread_for_stage(&task.stage_state, &stage.name, |id| {
+                threads.contains_key(&id)
+            })
+        })
+        .is_some_and(|thread| threads[&thread] == ThreadStatus::Done)
+}
+
 pub fn can_rerun_review(
     state: &StageState,
     stage: &str,
@@ -400,6 +414,7 @@ pub fn task_facts(
     files: &TaskFiles,
     waiting_for_permission: bool,
     reviewer_done: bool,
+    stage_agent_stopped: bool,
 ) -> TaskFacts {
     TaskFacts {
         waiting_for_permission,
@@ -409,6 +424,7 @@ pub fn task_facts(
             .map_or(0, |findings| open_findings(findings, &task.stage_state)),
         has_review: files.findings().is_some(),
         reviewer_done,
+        stage_agent_stopped,
     }
 }
 
@@ -1432,12 +1448,12 @@ mod tests {
 
     #[test]
     fn task_facts_report_which_files_were_read() {
-        let facts = task_facts(&task(Some("Plan")), &files_with_all(), false, false);
+        let facts = task_facts(&task(Some("Plan")), &files_with_all(), false, false, false);
 
         assert!(facts.has_plan);
         assert!(facts.has_review);
         assert_eq!(
-            task_facts(&task(None), &TaskFiles::default(), false, false),
+            task_facts(&task(None), &TaskFiles::default(), false, false, false),
             TaskFacts::default()
         );
     }
@@ -1451,17 +1467,26 @@ mod tests {
             .insert("f1".to_string(), Triage::Skip);
 
         assert_eq!(
-            task_facts(&review, &files_with_all(), false, false).open_findings,
+            task_facts(&review, &files_with_all(), false, false, false).open_findings,
             1
         );
     }
 
     #[test]
     fn permission_requests_and_finished_reviewers_pass_through() {
-        let facts = task_facts(&task(None), &TaskFiles::default(), true, true);
+        let facts = task_facts(&task(None), &TaskFiles::default(), true, true, false);
 
         assert!(facts.waiting_for_permission);
         assert!(facts.reviewer_done);
+    }
+
+    #[test]
+    fn task_facts_pass_the_stopped_stage_agent_through() {
+        let facts = task_facts(&task(None), &TaskFiles::default(), false, false, true);
+
+        assert!(facts.stage_agent_stopped);
+        assert!(!facts.waiting_for_permission);
+        assert!(!facts.reviewer_done);
     }
 
     fn check_result(passed: bool) -> CheckResult {
@@ -1501,6 +1526,61 @@ mod tests {
             thread,
         });
         (task, HashMap::from([(thread, status)]))
+    }
+
+    #[test]
+    fn stage_agent_stopped_only_when_the_current_stage_thread_is_done() {
+        let workflow = default_workflow();
+        let stopped = |status| {
+            let (task, threads) = started("Plan", status);
+            stage_agent_stopped(&workflow, &task, &threads)
+        };
+
+        assert!(stopped(ThreadStatus::Done));
+        assert!(!stopped(ThreadStatus::Working));
+        assert!(!stopped(ThreadStatus::WaitingForInput));
+        assert!(!stage_agent_stopped(
+            &workflow,
+            &task(Some("Plan")),
+            &HashMap::new()
+        ));
+    }
+
+    #[test]
+    fn stage_agent_stopped_reads_only_the_latest_thread_of_the_current_stage() {
+        let workflow = default_workflow();
+        let with_threads = |stage: &str, statuses: [(&str, ThreadStatus); 2]| {
+            let mut task = task(Some(stage));
+            let mut threads = HashMap::new();
+            for (thread_stage, status) in statuses {
+                let thread = ThreadId::new();
+                task.stage_state.threads.push(StageThread {
+                    stage: thread_stage.to_string(),
+                    thread,
+                });
+                threads.insert(thread, status);
+            }
+            stage_agent_stopped(&workflow, &task, &threads)
+        };
+
+        assert!(!with_threads(
+            "Plan",
+            [
+                ("Plan", ThreadStatus::Done),
+                ("Plan", ThreadStatus::Working)
+            ]
+        ));
+        assert!(with_threads(
+            "Plan",
+            [
+                ("Plan", ThreadStatus::Working),
+                ("Plan", ThreadStatus::Done)
+            ]
+        ));
+        assert!(!with_threads(
+            "TDD",
+            [("Plan", ThreadStatus::Done), ("Plan", ThreadStatus::Done)]
+        ));
     }
 
     fn greyed(label: &str) -> NextStep {
