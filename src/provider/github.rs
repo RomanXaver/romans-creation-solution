@@ -840,6 +840,14 @@ pub fn parse_conversation(json: &str) -> Result<Vec<Comment>> {
         .collect())
 }
 
+pub fn parse_reviews(json: &str) -> Result<Vec<Comment>> {
+    todo!()
+}
+
+pub fn join_by_time(comments: Vec<Comment>, reviews: Vec<Comment>) -> Vec<Comment> {
+    todo!()
+}
+
 pub fn line_comment_args(owner_repo: &str, number: u64) -> Vec<String> {
     owned(&[
         "api",
@@ -1776,6 +1784,58 @@ mod tests {
                 .map(|comment| comment.author.as_str())
                 .collect::<Vec<_>>(),
             ["bob", "alice", "carol"]
+        );
+    }
+
+    #[test]
+    fn reviews_keep_submitted_summaries_and_drop_empty_ones() {
+        let json = r#"[
+            {"user":{"login":"bob"},"body":"Please add tests","submitted_at":"2026-11-01T11:00:00Z","state":"CHANGES_REQUESTED"},
+            {"user":{"login":"alice"},"body":"","submitted_at":"2026-11-01T11:05:00Z","state":"APPROVED"}
+        ][
+            {"user":{"login":"carol"},"body":null,"submitted_at":"2026-11-01T11:10:00Z","state":"COMMENTED"},
+            {"user":{"login":"dave"},"body":"draft","submitted_at":null,"state":"PENDING"},
+            {"user":null,"body":"Old","submitted_at":"2026-11-01T09:00:00Z","state":"DISMISSED"}
+        ]"#;
+
+        let reviews = parse_reviews(json).unwrap();
+
+        assert_eq!(
+            reviews,
+            [
+                Comment {
+                    author: "bob".to_string(),
+                    body: "Please add tests".to_string(),
+                    created_at: "2026-11-01T11:00:00Z".to_string(),
+                },
+                Comment {
+                    author: "ghost".to_string(),
+                    body: "Old".to_string(),
+                    created_at: "2026-11-01T09:00:00Z".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn conversation_puts_review_summaries_in_time_order_with_comments() {
+        let at = |author: &str, time: &str| Comment {
+            author: author.to_string(),
+            body: String::new(),
+            created_at: format!("2026-11-01T{time}:00Z"),
+        };
+
+        let joined = join_by_time(
+            vec![at("first", "10:00"), at("third", "12:00")],
+            vec![at("second", "11:00")],
+        );
+
+        assert_eq!(
+            joined
+                .iter()
+                .map(|comment| comment.author.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
         );
     }
 
