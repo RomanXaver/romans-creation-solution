@@ -220,12 +220,19 @@ pub trait Provider: Send + Sync {
         body: &str,
     ) -> Result<CreatedMergeRequest>;
     fn merge_when_ready(&self, number: u64) -> Result<()>;
+    fn has_merge_request(&self, source: &str) -> Result<bool>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedMergeRequest {
     pub number: u64,
     pub url: String,
+}
+
+pub(crate) fn parse_any_listed(stdout: &str) -> Result<bool> {
+    let listed: Vec<serde_json::Value> =
+        serde_json::from_str(stdout).context("read the merge request list")?;
+    Ok(!listed.is_empty())
 }
 
 pub(crate) fn parse_created_number(stdout: &str) -> Result<u64> {
@@ -490,6 +497,13 @@ fn civil_date(days_since_epoch: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merge_request_list_says_whether_any_exist() {
+        assert!(parse_any_listed("[{\"number\":1}]").unwrap());
+        assert!(!parse_any_listed("[]").unwrap());
+        assert!(parse_any_listed("oops").is_err());
+    }
 
     fn merge_request(number: u64, branch: &str, state: MrState) -> MergeRequest {
         MergeRequest {

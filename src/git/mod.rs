@@ -4,16 +4,21 @@ pub mod patch;
 pub(crate) mod remote_fixture;
 
 use std::io::Write as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+
+use crate::process::{terminate_group, wait_with_timeout};
 
 use self::parse::{
     Branch, Change, Commit, FileStatus, Stash, parse_branches, parse_log, parse_stashes,
     parse_status,
 };
 
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 const STASH_REF: &str = "stash@{";
 const NOT_MERGED: &str = "is not fully merged";
 const PLAIN_DIFF: [&str; 2] = ["--no-color", "--no-ext-diff"];
@@ -66,7 +71,12 @@ impl Repo {
         ok_codes: &[i32],
         stdin: Option<&str>,
     ) -> Result<Vec<u8>> {
-        execute(self.command(args), args, ok_codes, stdin)
+        execute(self.command(args), args, ok_codes, stdin, None)
+    }
+
+    pub(crate) fn network(&self, args: &[&str]) -> Result<String> {
+        let stdout = execute(self.command(args), args, &[0], None, Some(NETWORK_TIMEOUT))?;
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 
     pub(crate) fn git(&self, args: &[&str]) -> Result<String> {
@@ -197,7 +207,7 @@ impl Repo {
         let args = ["branch", "-d", name];
         let mut command = self.command(&args);
         command.env("LC_ALL", "C");
-        match execute(command, &args, &[0], None) {
+        match execute(command, &args, &[0], None, None) {
             Ok(_) => Ok(BranchDelete::Deleted),
             Err(err) if err.to_string().contains(NOT_MERGED) => Ok(BranchDelete::NotMerged),
             Err(err) => Err(err),
@@ -311,6 +321,7 @@ fn execute(
     args: &[&str],
     ok_codes: &[i32],
     stdin: Option<&str>,
+    timeout: Option<Duration>,
 ) -> Result<Vec<u8>> {
     command
         .stdin(if stdin.is_some() {
@@ -320,11 +331,24 @@ fn execute(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if timeout.is_some() {
+        command.process_group(0);
+    }
     let mut child = command.spawn().context("run git")?;
     if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
         pipe.write_all(input.as_bytes()).context("write to git")?;
     }
-    let output = child.wait_with_output().context("run git")?;
+    let output = match timeout {
+        None => child.wait_with_output().context("run git")?,
+        Some(timeout) => match wait_with_timeout(&mut child, timeout).context("run git")? {
+            Some(output) => output,
+            None => {
+                terminate_group(child.id() as libc::pid_t);
+                let _ = child.wait();
+                bail!("git {} timed out after {timeout:?}", args[0]);
+            }
+        },
+    };
     if !output
         .status
         .code()

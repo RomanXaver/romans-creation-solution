@@ -94,6 +94,12 @@ struct EditorActions {
     delete: Option<EditorAction>,
 }
 
+#[derive(PartialEq)]
+enum PublishTarget {
+    File(PathBuf),
+    Deletion,
+}
+
 struct EditorState {
     dirty: bool,
     unpublished: bool,
@@ -232,7 +238,24 @@ impl SettingsView {
         self.rules_saved = text;
     }
 
+    fn start_publishing(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.publishing > 0 {
+            return false;
+        }
+        self.publishing += 1;
+        cx.notify();
+        true
+    }
+
+    fn stop_publishing(&mut self, cx: &mut Context<Self>) {
+        self.publishing -= 1;
+        cx.notify();
+    }
+
     fn save_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.start_publishing(cx) {
+            return;
+        }
         let text = self.rules_input.read(cx).value().to_string();
         let agents_dir = self.agents_dir.clone();
         let write = cx.background_spawn({
@@ -245,9 +268,12 @@ impl SettingsView {
                 Ok(()) => {
                     this.rules_saved = text;
                     let key = this.agents_dir.join(RULES_FILE);
-                    this.publish_change(rules_change(), Some(key), window, cx);
+                    this.publish_change(rules_change(), PublishTarget::File(key), window, cx);
                 }
-                Err(err) => notify_error(format!("Could not save the rules: {err:#}"), window, cx),
+                Err(err) => {
+                    this.stop_publishing(cx);
+                    notify_error(format!("Could not save the rules: {err:#}"), window, cx)
+                }
             });
         })
         .detach();
@@ -324,6 +350,9 @@ impl SettingsView {
         let Some(path) = self.open_skill.clone() else {
             return;
         };
+        if !self.start_publishing(cx) {
+            return;
+        }
         let text = self.skill_input.read(cx).value().to_string();
         let write = cx.background_spawn({
             let (path, text) = (path.clone(), text.clone());
@@ -339,7 +368,10 @@ impl SettingsView {
                     this.reload(window, cx);
                     this.publish_skill(&path, SkillAction::Update, window, cx);
                 }
-                Err(err) => notify_error(format!("Could not save the skill: {err:#}"), window, cx),
+                Err(err) => {
+                    this.stop_publishing(cx);
+                    notify_error(format!("Could not save the skill: {err:#}"), window, cx)
+                }
             });
         })
         .detach();
@@ -377,6 +409,9 @@ impl SettingsView {
     }
 
     fn add_skill(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.start_publishing(cx) {
+            return;
+        }
         let agents_dir = self.agents_dir.clone();
         let create = cx.background_spawn(async move { create_skill(&agents_dir, &name) });
         cx.spawn_in(window, async move |this, cx| {
@@ -388,6 +423,7 @@ impl SettingsView {
                     this.publish_skill(&path, SkillAction::Add, window, cx);
                 }
                 Err(err) => {
+                    this.stop_publishing(cx);
                     notify_error(format!("Could not create the skill: {err:#}"), window, cx)
                 }
             });
@@ -418,9 +454,13 @@ impl SettingsView {
             Ok(change) => change,
             Err(err) => return notify_error(format!("{err:#}"), window, cx),
         };
+        if !self.start_publishing(cx) {
+            return;
+        }
+        let agents_dir = self.agents_dir.clone();
         let delete = cx.background_spawn({
             let path = path.clone();
-            async move { delete_skill(&path) }
+            async move { delete_skill(&agents_dir, &path) }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = delete.await;
@@ -431,9 +471,10 @@ impl SettingsView {
                     }
                     this.unpublished.remove(&path);
                     this.reload(window, cx);
-                    this.publish_change(change, None, window, cx);
+                    this.publish_change(change, PublishTarget::Deletion, window, cx);
                 }
                 Err(err) => {
+                    this.stop_publishing(cx);
                     notify_error(format!("Could not delete the skill: {err:#}"), window, cx)
                 }
             });
@@ -449,31 +490,37 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         match skill_change(&self.agents_dir, skill_md, action) {
-            Ok(change) => self.publish_change(change, Some(skill_md.to_path_buf()), window, cx),
-            Err(err) => notify_error(format!("Could not publish: {err:#}"), window, cx),
+            Ok(change) => self.publish_change(
+                change,
+                PublishTarget::File(skill_md.to_path_buf()),
+                window,
+                cx,
+            ),
+            Err(err) => {
+                self.stop_publishing(cx);
+                notify_error(format!("Could not publish: {err:#}"), window, cx)
+            }
         }
     }
 
     fn publish_change(
         &mut self,
         change: Change,
-        key: Option<PathBuf>,
+        target: PublishTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.publishing += 1;
-        cx.notify();
         let agents_dir = self.agents_dir.clone();
         let run = cx.background_spawn(async move { publish(&agents_dir, &change) });
         cx.spawn_in(window, async move |this, cx| {
             let result = run.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.publishing -= 1;
-                match (&result, &key) {
-                    (Ok(_), Some(key)) => {
+                match (&result, &target) {
+                    (Ok(_), PublishTarget::File(key)) => {
                         this.unpublished.remove(key);
                     }
-                    (Err(_), Some(key)) => {
+                    (Err(_), PublishTarget::File(key)) => {
                         this.unpublished.insert(key.clone());
                     }
                     _ => {}
@@ -489,7 +536,7 @@ impl SettingsView {
                         Notification::info(format!("PR waits for checks: {url}")),
                         cx,
                     ),
-                    Err(err) if key.is_none() => notify_error(
+                    Err(err) if target == PublishTarget::Deletion => notify_error(
                         format!(
                             "Could not publish the deletion: {err:#}. Commit it by hand in ~/.agents."
                         ),
@@ -847,6 +894,7 @@ fn editor(
                 .outline()
                 .small()
                 .label("Revert")
+                .disabled(!dirty)
                 .on_click(cx.listener(move |this, _, window, cx| revert(this, window, cx))),
         )
         .child(
