@@ -6,7 +6,7 @@ use gpui_kit::{AppContext as _, Context, Window};
 use super::AppView;
 use crate::agents::hub::TaskAgentStatus;
 use crate::model::{Selection, Task, TaskId, TaskKind, View, WorkspaceId};
-use crate::provider::{self, BoardMove, Issue, MergeRequest, ReviewThread};
+use crate::provider::{self, BoardMove, Issue, MergeRequest};
 use crate::ui::dialogs::{self, TextPrompt};
 use crate::ui::{notify_error, state};
 use crate::{paths, worktree};
@@ -96,15 +96,14 @@ impl AppView {
         }
     }
 
-    pub(super) fn address_comments(
+    pub(super) fn fix_comments(
         &mut self,
         workspace: WorkspaceId,
         mr: MergeRequest,
-        threads: Vec<ReviewThread>,
+        prompt: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prompt = provider::task_prompt_for_threads(&mr, &threads);
         self.prompt_on_branch(workspace, mr, prompt, window, cx);
     }
 

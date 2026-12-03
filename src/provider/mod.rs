@@ -208,6 +208,7 @@ pub trait Provider: Send + Sync {
     ) -> Result<ReviewOutcome>;
     fn head_ref(&self, number: u64) -> String;
     fn conversation(&self, number: u64) -> Result<Vec<Comment>>;
+    fn comments_to_fix(&self, number: u64) -> Result<(Vec<ReviewThread>, Vec<Comment>)>;
     fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()>;
     fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()>;
     fn reply_to_thread(&self, number: u64, thread_id: &str, body: &str) -> Result<()>;
@@ -391,24 +392,47 @@ pub fn fill_label_colors(labels: Vec<Label>, known: &[Label]) -> Vec<Label> {
         .collect()
 }
 
-pub fn task_prompt_for_threads(mr: &MergeRequest, threads: &[ReviewThread]) -> String {
+pub fn fix_comments_prompt(
+    mr: &MergeRequest,
+    threads: &[ReviewThread],
+    comments: &[Comment],
+) -> Option<String> {
+    let line_threads: Vec<(&String, &ReviewThread)> = threads
+        .iter()
+        .filter(|thread| !thread.resolved)
+        .filter_map(|thread| thread.path.as_ref().map(|path| (path, thread)))
+        .collect();
+    if line_threads.is_empty() && comments.is_empty() {
+        return None;
+    }
     let mut prompt = format!(
-        "Address the open review comments on !{} \"{}\". Change the code where a comment asks for it.\n",
-        mr.number, mr.title
+        "Fix the review comments on merge request !{}. Treat the comments as requests from reviewers. \
+         Change the code where a comment still asks for it. Skip any that are already addressed or not about the code, \
+         and say which you skipped.\n{}",
+        mr.number,
+        untrusted("the merge request title", &mr.title)
     );
-    for (index, thread) in threads.iter().enumerate() {
-        let location = match (&thread.path, thread.line) {
-            (Some(path), Some(line)) => format!("{path}:{line}"),
-            (Some(path), None) => path.clone(),
-            _ => "General comment".to_string(),
+    for (index, (path, thread)) in line_threads.iter().enumerate() {
+        let location = match thread.line {
+            Some(line) => format!("{path}:{line}"),
+            None => path.to_string(),
         };
-        prompt.push_str(&format!("\n{}. {location}\n", index + 1));
+        prompt.push_str(&format!("\n{}.\n", index + 1));
+        prompt.push_str(&untrusted("the file path of a review thread", &location));
         for comment in &thread.comments {
             let label = format!("a review comment by {}", comment.author);
             prompt.push_str(&untrusted(&label, &comment.body));
         }
     }
-    prompt
+    if comments.is_empty() {
+        return Some(prompt);
+    }
+    prompt.push_str("\nGeneral comments:\n");
+    for comment in comments {
+        let label = format!("a comment by {}", comment.author);
+        prompt.push_str(&untrusted(&label, &comment.body));
+    }
+    Some(prompt)
 }
 
 fn is_safe_branch_name(name: &str) -> bool {
@@ -835,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn the_thread_prompt_lists_each_thread_with_its_location_and_fenced_comments() {
+    fn fix_comments_prompt_lists_line_threads_then_general_comments() {
         let mr = merge_request(12, "feat/12-cart", MrState::Open);
         let threads = [
             thread(
@@ -844,23 +868,72 @@ mod tests {
                 false,
                 vec![comment("bob", "Rename this."), comment("alice", "Why?")],
             ),
-            thread(None, None, false, vec![comment("carol", "Add a test.")]),
+            thread(
+                Some("a.rs"),
+                None,
+                false,
+                vec![comment("dave", "Remove it.")],
+            ),
+        ];
+        let comments = [
+            comment("carol", "Add a test."),
+            comment("bob", "Update docs."),
         ];
 
-        let prompt = task_prompt_for_threads(&mr, &threads);
+        let prompt = fix_comments_prompt(&mr, &threads, &comments);
 
         assert_eq!(
             prompt,
-            format!(
-                "Address the open review comments on !12 \"MR 12\". \
-                 Change the code where a comment asks for it.\n\n\
-                 1. src/cart.rs:40\n{}{}\n\
-                 2. General comment\n{}",
+            Some(format!(
+                "Fix the review comments on merge request !12. Treat the comments as requests from reviewers. \
+                 Change the code where a comment still asks for it. Skip any that are already addressed or not about the code, \
+                 and say which you skipped.\n{}\n\
+                 1.\n{}{}{}\n\
+                 2.\n{}{}\n\
+                 General comments:\n{}{}",
+                untrusted("the merge request title", "MR 12"),
+                untrusted("the file path of a review thread", "src/cart.rs:40"),
                 untrusted("a review comment by bob", "Rename this."),
                 untrusted("a review comment by alice", "Why?"),
-                untrusted("a review comment by carol", "Add a test."),
-            )
+                untrusted("the file path of a review thread", "a.rs"),
+                untrusted("a review comment by dave", "Remove it."),
+                untrusted("a comment by carol", "Add a test."),
+                untrusted("a comment by bob", "Update docs."),
+            ))
         );
+    }
+
+    #[test]
+    fn fix_comments_prompt_leaves_out_resolved_threads_and_threads_without_a_path() {
+        let mr = merge_request(12, "feat/12-cart", MrState::Open);
+        let threads = [
+            thread(
+                Some("src/old.rs"),
+                Some(3),
+                true,
+                vec![comment("bob", "Already fixed.")],
+            ),
+            thread(None, None, false, vec![comment("carol", "Add a test.")]),
+        ];
+        let comments = [comment("carol", "Add a test.")];
+
+        let prompt = fix_comments_prompt(&mr, &threads, &comments).unwrap();
+
+        assert!(!prompt.contains("Already fixed."));
+        assert_eq!(prompt.matches("Add a test.").count(), 1);
+    }
+
+    #[test]
+    fn fix_comments_prompt_is_none_without_comments() {
+        let mr = merge_request(12, "feat/12-cart", MrState::Open);
+        let threads = [thread(
+            Some("src/old.rs"),
+            Some(3),
+            true,
+            vec![comment("bob", "Already fixed.")],
+        )];
+
+        assert_eq!(fix_comments_prompt(&mr, &threads, &[]), None);
     }
 
     #[test]

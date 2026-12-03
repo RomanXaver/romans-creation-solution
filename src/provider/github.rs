@@ -174,6 +174,15 @@ struct CommentNode {
 }
 
 #[derive(Deserialize)]
+struct ReviewJson {
+    user: Option<Login>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    submitted_at: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct IssueCommentJson {
     user: Option<Login>,
     body: String,
@@ -840,6 +849,49 @@ pub fn parse_conversation(json: &str) -> Result<Vec<Comment>> {
         .collect())
 }
 
+pub fn reviews_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--paginate",
+        &format!("repos/{owner_repo}/pulls/{number}/reviews?per_page={CONVERSATION_PAGE_SIZE}"),
+    ])
+}
+
+pub fn parse_reviews(json: &str) -> Result<Vec<Comment>> {
+    let mut reviews = Vec::new();
+    for page in serde_json::Deserializer::from_str(json).into_iter::<Vec<ReviewJson>>() {
+        reviews.extend(page.context("read gh output")?);
+    }
+    Ok(reviews
+        .into_iter()
+        .filter_map(|review| {
+            let body = review.body.filter(|body| !body.trim().is_empty())?;
+            Some(Comment {
+                author: login(review.user),
+                body,
+                created_at: review.submitted_at?,
+            })
+        })
+        .collect())
+}
+
+pub fn join_by_time(comments: Vec<Comment>, reviews: Vec<Comment>) -> Vec<Comment> {
+    let mut joined = comments;
+    joined.extend(reviews);
+    joined.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    joined
+}
+
+fn with_reviews(comments: Vec<Comment>, reviews: Result<Vec<Comment>>) -> Vec<Comment> {
+    match reviews {
+        Ok(reviews) => join_by_time(comments, reviews),
+        Err(err) => {
+            log::warn!("could not load the review summaries: {err:#}");
+            comments
+        }
+    }
+}
+
 pub fn line_comment_args(owner_repo: &str, number: u64) -> Vec<String> {
     owned(&[
         "api",
@@ -943,6 +995,14 @@ impl GitHub {
             }
             sleep(CHECKS_INTERVAL);
         }
+    }
+
+    fn issue_comments(&self, number: u64) -> Result<Vec<Comment>> {
+        parse_conversation(&self.gh(&conversation_args(&self.owner_repo()?, number))?)
+    }
+
+    fn reviews(&self, number: u64) -> Result<Vec<Comment>> {
+        parse_reviews(&self.gh(&reviews_args(&self.owner_repo()?, number))?)
     }
 
     fn search(&self, filter: &str, first: u64) -> Result<Vec<MergeRequest>> {
@@ -1054,7 +1114,15 @@ impl Provider for GitHub {
     }
 
     fn conversation(&self, number: u64) -> Result<Vec<Comment>> {
-        parse_conversation(&self.gh(&conversation_args(&self.owner_repo()?, number))?)
+        Ok(with_reviews(
+            self.issue_comments(number)?,
+            self.reviews(number),
+        ))
+    }
+
+    fn comments_to_fix(&self, number: u64) -> Result<(Vec<ReviewThread>, Vec<Comment>)> {
+        let comments = join_by_time(self.issue_comments(number)?, self.reviews(number)?);
+        Ok((self.threads(number)?, comments))
     }
 
     fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()> {
@@ -1777,6 +1845,92 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["bob", "alice", "carol"]
         );
+    }
+
+    #[test]
+    fn reviews_keep_submitted_summaries_and_drop_empty_ones() {
+        let json = r#"[
+            {"user":{"login":"bob"},"body":"Please add tests","submitted_at":"2026-11-01T11:00:00Z","state":"CHANGES_REQUESTED"},
+            {"user":{"login":"alice"},"body":"","submitted_at":"2026-11-01T11:05:00Z","state":"APPROVED"}
+        ][
+            {"user":{"login":"carol"},"body":null,"submitted_at":"2026-11-01T11:10:00Z","state":"COMMENTED"},
+            {"user":{"login":"dave"},"body":"draft","submitted_at":null,"state":"PENDING"},
+            {"user":null,"body":"Old","submitted_at":"2026-11-01T09:00:00Z","state":"DISMISSED"}
+        ]"#;
+
+        let reviews = parse_reviews(json).unwrap();
+
+        assert_eq!(
+            reviews,
+            [
+                Comment {
+                    author: "bob".to_string(),
+                    body: "Please add tests".to_string(),
+                    created_at: "2026-11-01T11:00:00Z".to_string(),
+                },
+                Comment {
+                    author: "ghost".to_string(),
+                    body: "Old".to_string(),
+                    created_at: "2026-11-01T09:00:00Z".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reviews_args_list_every_page_of_the_pull_request_reviews() {
+        assert_eq!(
+            reviews_args("acme/shop", 12),
+            [
+                "api",
+                "--paginate",
+                &format!("repos/acme/shop/pulls/12/reviews?per_page={CONVERSATION_PAGE_SIZE}")
+            ]
+        );
+    }
+
+    #[test]
+    fn reviews_drop_bodies_with_only_whitespace() {
+        let json = r#"[
+            {"user":{"login":"bob"},"body":"  \n","submitted_at":"2026-11-01T11:00:00Z","state":"COMMENTED"}
+        ]"#;
+
+        assert!(parse_reviews(json).unwrap().is_empty());
+    }
+
+    #[test]
+    fn conversation_puts_review_summaries_in_time_order_with_comments() {
+        let at = |author: &str, time: &str| Comment {
+            author: author.to_string(),
+            body: String::new(),
+            created_at: format!("2026-11-01T{time}:00Z"),
+        };
+
+        let joined = join_by_time(
+            vec![at("first", "10:00"), at("third", "12:00")],
+            vec![at("second", "11:00")],
+        );
+
+        assert_eq!(
+            joined
+                .iter()
+                .map(|comment| comment.author.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+    }
+
+    #[test]
+    fn a_failed_reviews_request_still_returns_the_comments() {
+        let comments = vec![Comment {
+            author: "bob".to_string(),
+            body: "Looks good.".to_string(),
+            created_at: "2026-11-01T10:00:00Z".to_string(),
+        }];
+
+        let joined = with_reviews(comments.clone(), Err(anyhow!("gh failed")));
+
+        assert_eq!(joined, comments);
     }
 
     #[test]
