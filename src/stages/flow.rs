@@ -134,6 +134,14 @@ pub fn stage_to_offer<'a>(
     stage_to_start(workflow, task)
 }
 
+pub fn stage_agent_stopped(
+    workflow: &Workflow,
+    task: &Task,
+    threads: &HashMap<ThreadId, ThreadStatus>,
+) -> bool {
+    false
+}
+
 pub fn can_rerun_review(
     state: &StageState,
     stage: &str,
@@ -400,6 +408,7 @@ pub fn task_facts(
     files: &TaskFiles,
     waiting_for_permission: bool,
     reviewer_done: bool,
+    stage_agent_stopped: bool,
 ) -> TaskFacts {
     TaskFacts {
         waiting_for_permission,
@@ -409,6 +418,7 @@ pub fn task_facts(
             .map_or(0, |findings| open_findings(findings, &task.stage_state)),
         has_review: files.findings().is_some(),
         reviewer_done,
+        stage_agent_stopped,
     }
 }
 
@@ -1432,12 +1442,12 @@ mod tests {
 
     #[test]
     fn task_facts_report_which_files_were_read() {
-        let facts = task_facts(&task(Some("Plan")), &files_with_all(), false, false);
+        let facts = task_facts(&task(Some("Plan")), &files_with_all(), false, false, false);
 
         assert!(facts.has_plan);
         assert!(facts.has_review);
         assert_eq!(
-            task_facts(&task(None), &TaskFiles::default(), false, false),
+            task_facts(&task(None), &TaskFiles::default(), false, false, false),
             TaskFacts::default()
         );
     }
@@ -1451,14 +1461,14 @@ mod tests {
             .insert("f1".to_string(), Triage::Skip);
 
         assert_eq!(
-            task_facts(&review, &files_with_all(), false, false).open_findings,
+            task_facts(&review, &files_with_all(), false, false, false).open_findings,
             1
         );
     }
 
     #[test]
     fn permission_requests_and_finished_reviewers_pass_through() {
-        let facts = task_facts(&task(None), &TaskFiles::default(), true, true);
+        let facts = task_facts(&task(None), &TaskFiles::default(), true, true, false);
 
         assert!(facts.waiting_for_permission);
         assert!(facts.reviewer_done);
@@ -1501,6 +1511,24 @@ mod tests {
             thread,
         });
         (task, HashMap::from([(thread, status)]))
+    }
+
+    #[test]
+    fn stage_agent_stopped_only_when_the_current_stage_thread_is_done() {
+        let workflow = default_workflow();
+        let stopped = |status| {
+            let (task, threads) = started("Plan", status);
+            stage_agent_stopped(&workflow, &task, &threads)
+        };
+
+        assert!(stopped(ThreadStatus::Done));
+        assert!(!stopped(ThreadStatus::Working));
+        assert!(!stopped(ThreadStatus::WaitingForInput));
+        assert!(!stage_agent_stopped(
+            &workflow,
+            &task(Some("Plan")),
+            &HashMap::new()
+        ));
     }
 
     fn greyed(label: &str) -> NextStep {

@@ -5,6 +5,7 @@ use crate::stages::{StageKind, active_stage, stage_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxKind {
+    PlanQuestion,
     PlanToApprove,
     Permission,
     FindingsToTriage,
@@ -27,6 +28,7 @@ pub struct TaskFacts {
     pub open_findings: usize,
     pub has_review: bool,
     pub reviewer_done: bool,
+    pub stage_agent_stopped: bool,
 }
 
 pub fn collect(
@@ -158,6 +160,47 @@ mod tests {
             kinds_in(&approving_plan(renamed_workflow()), &state, facts),
             [InboxKind::PlanToApprove]
         );
+    }
+
+    #[test]
+    fn plan_agent_that_stopped_without_a_plan_asks_a_question() {
+        let state = state_with(vec![feature(Some("Plan"))]);
+        let facts = TaskFacts {
+            stage_agent_stopped: true,
+            ..TaskFacts::default()
+        };
+
+        assert_eq!(kinds(&state, facts), [InboxKind::PlanQuestion]);
+    }
+
+    #[test]
+    fn plan_question_is_gone_once_the_plan_is_written() {
+        let state = state_with(vec![feature(Some("Plan"))]);
+        let facts = TaskFacts {
+            stage_agent_stopped: true,
+            has_plan: true,
+            ..TaskFacts::default()
+        };
+
+        assert!(kinds(&state, facts).is_empty());
+    }
+
+    #[test]
+    fn working_plan_agent_asks_no_question() {
+        let state = state_with(vec![feature(Some("Plan"))]);
+
+        assert!(kinds(&state, TaskFacts::default()).is_empty());
+    }
+
+    #[test]
+    fn stopped_agent_outside_the_plan_stage_is_no_plan_question() {
+        let state = state_with(vec![feature(Some("TDD"))]);
+        let facts = TaskFacts {
+            stage_agent_stopped: true,
+            ..TaskFacts::default()
+        };
+
+        assert!(kinds(&state, facts).is_empty());
     }
 
     #[test]

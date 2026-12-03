@@ -226,6 +226,7 @@ impl AppView {
                 self.stage_files.get(&task.id).unwrap_or(&none),
                 any(ThreadStatus::WaitingForInput),
                 any(ThreadStatus::Done),
+                false,
             )
         })
     }
