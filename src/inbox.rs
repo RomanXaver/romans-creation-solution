@@ -1,5 +1,6 @@
 use crate::model::{AppState, Task, TaskId, TaskKind, WorkspaceId};
-use crate::stages::workflow::Workflow;
+use crate::stages::flow::checks_used_up;
+use crate::stages::workflow::{Gate, Workflow};
 use crate::stages::{StageKind, active_stage, stage_kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,7 +8,6 @@ pub enum InboxKind {
     PlanToApprove,
     Permission,
     FindingsToTriage,
-    MrReadyToOpen,
     ReviewFinished,
     ChecksFailed,
 }
@@ -25,7 +25,6 @@ pub struct TaskFacts {
     pub waiting_for_permission: bool,
     pub has_plan: bool,
     pub open_findings: usize,
-    pub has_mr_draft: bool,
     pub has_review: bool,
     pub reviewer_done: bool,
 }
@@ -60,10 +59,11 @@ fn task_kinds(
     let in_stage = |kind| stage.is_some_and(|stage| stage_kind(stage) == kind);
     let done = &task.stage_state;
     let approved = stage.is_some_and(|stage| done.approved.contains(&stage.name));
+    let needs_approval = stage.is_some_and(|stage| stage.gate == Gate::Approve);
     [
         (facts.waiting_for_permission, InboxKind::Permission),
         (
-            in_stage(StageKind::Plan) && facts.has_plan && !approved,
+            in_stage(StageKind::Plan) && needs_approval && facts.has_plan && !approved,
             InboxKind::PlanToApprove,
         ),
         (
@@ -71,8 +71,8 @@ fn task_kinds(
             InboxKind::FindingsToTriage,
         ),
         (
-            in_stage(StageKind::Mr) && facts.has_mr_draft && !done.mr_sent,
-            InboxKind::MrReadyToOpen,
+            in_stage(StageKind::Tdd) && checks_used_up(done),
+            InboxKind::ChecksFailed,
         ),
         (
             matches!(task.kind, TaskKind::Review { .. })
@@ -129,6 +129,11 @@ mod tests {
         kinds_in(&default_workflow(), state, facts)
     }
 
+    fn approving_plan(mut workflow: Workflow) -> Workflow {
+        workflow.stages[0].gate = Gate::Approve;
+        workflow
+    }
+
     fn renamed_workflow() -> Workflow {
         let mut workflow = default_workflow();
         for (stage, name) in workflow
@@ -150,22 +155,8 @@ mod tests {
         };
 
         assert_eq!(
-            kinds_in(&renamed_workflow(), &state, facts),
+            kinds_in(&approving_plan(renamed_workflow()), &state, facts),
             [InboxKind::PlanToApprove]
-        );
-    }
-
-    #[test]
-    fn ready_mr_draft_of_a_renamed_mr_stage_waits_to_be_opened() {
-        let state = state_with(vec![feature(Some("Ship"))]);
-        let facts = TaskFacts {
-            has_mr_draft: true,
-            ..TaskFacts::default()
-        };
-
-        assert_eq!(
-            kinds_in(&renamed_workflow(), &state, facts),
-            [InboxKind::MrReadyToOpen]
         );
     }
 
@@ -188,7 +179,21 @@ mod tests {
             ..TaskFacts::default()
         };
 
-        assert_eq!(kinds(&state, facts), [InboxKind::PlanToApprove]);
+        assert_eq!(
+            kinds_in(&approving_plan(default_workflow()), &state, facts),
+            [InboxKind::PlanToApprove]
+        );
+    }
+
+    #[test]
+    fn a_written_plan_needs_no_approval_by_default() {
+        let state = state_with(vec![feature(Some("Plan"))]);
+        let facts = TaskFacts {
+            has_plan: true,
+            ..TaskFacts::default()
+        };
+
+        assert!(kinds(&state, facts).is_empty());
     }
 
     #[test]
@@ -241,40 +246,6 @@ mod tests {
         let state = state_with(vec![task("MR 7", TaskKind::Review { number: 7 }, None)]);
         let facts = TaskFacts {
             reviewer_done: true,
-            ..TaskFacts::default()
-        };
-
-        assert!(kinds(&state, facts).is_empty());
-    }
-
-    #[test]
-    fn ready_mr_draft_waits_to_be_opened() {
-        let state = state_with(vec![feature(Some("MR"))]);
-        let facts = TaskFacts {
-            has_mr_draft: true,
-            ..TaskFacts::default()
-        };
-
-        assert_eq!(kinds(&state, facts), [InboxKind::MrReadyToOpen]);
-    }
-
-    #[test]
-    fn sent_mr_draft_is_not_in_the_inbox() {
-        let mut task = feature(Some("MR"));
-        task.stage_state.mr_sent = true;
-        let facts = TaskFacts {
-            has_mr_draft: true,
-            ..TaskFacts::default()
-        };
-
-        assert!(kinds(&state_with(vec![task]), facts).is_empty());
-    }
-
-    #[test]
-    fn mr_draft_outside_the_mr_stage_is_not_in_the_inbox() {
-        let state = state_with(vec![feature(Some("Review"))]);
-        let facts = TaskFacts {
-            has_mr_draft: true,
             ..TaskFacts::default()
         };
 
@@ -340,7 +311,7 @@ mod tests {
         };
 
         assert_eq!(
-            kinds(&state, facts),
+            kinds_in(&approving_plan(default_workflow()), &state, facts),
             [InboxKind::Permission, InboxKind::PlanToApprove]
         );
     }
@@ -420,5 +391,18 @@ mod tests {
             kinds(&state_with(vec![task]), TaskFacts::default()),
             [InboxKind::ChecksFailed]
         );
+    }
+
+    #[test]
+    fn red_checks_with_tries_left_are_not_in_the_inbox() {
+        let mut task = feature(Some("TDD"));
+        task.stage_state.checks = Some(vec![CheckResult {
+            command: "cargo test".to_string(),
+            passed: false,
+            output: String::new(),
+        }]);
+        task.stage_state.check_retries = 2;
+
+        assert!(kinds(&state_with(vec![task]), TaskFacts::default()).is_empty());
     }
 }

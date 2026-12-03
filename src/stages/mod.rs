@@ -16,7 +16,8 @@ use crate::model::{Task, TaskId};
 use crate::prompt::untrusted;
 use crate::provider::DraftComment;
 use checks::CheckResult;
-use findings::{Finding, Triage};
+use findings::Triage;
+use flow::TaskFiles;
 use workflow::{Gate, StageConfig, Workflow};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -42,7 +43,6 @@ pub struct StageState {
     pub approved: Vec<String>,
     pub checks: Option<Vec<CheckResult>>,
     pub triage: HashMap<String, Triage>,
-    pub mr_sent: bool,
     pub mr_number: Option<u64>,
     pub memory: MemoryStep,
     pub review_drafts: Vec<DraftComment>,
@@ -74,7 +74,6 @@ pub struct PromptContext {
     pub plan: Option<PathBuf>,
     pub artifact: Option<PathBuf>,
     pub review_file: PathBuf,
-    pub mr_file: PathBuf,
     pub memory_file: PathBuf,
     pub default_branch: String,
 }
@@ -121,19 +120,23 @@ pub fn move_stage(workflow: &Workflow, current: Option<&str>, step: StageMove) -
     workflow.stages.get(target).map(|stage| stage.name.clone())
 }
 
-pub fn gate_open(stage: &StageConfig, state: &StageState, findings: Option<&[Finding]>) -> bool {
+pub fn gate_open(stage: &StageConfig, state: &StageState, files: &TaskFiles) -> bool {
     match stage.gate {
         Gate::Approve => state.approved.contains(&stage.name),
         Gate::ChecksGreen => state
             .checks
             .as_ref()
             .is_some_and(|checks| checks.iter().all(|check| check.passed)),
-        Gate::FindingsTriaged => findings.is_some_and(|findings| {
+        Gate::FindingsTriaged => files.findings().is_some_and(|findings| {
             findings
                 .iter()
                 .all(|finding| state.triage.contains_key(&finding.id))
         }),
-        Gate::PlanWritten | Gate::MrOpened => todo!(),
+        Gate::PlanWritten => files
+            .plan
+            .as_deref()
+            .is_some_and(|plan| !plan.trim().is_empty()),
+        Gate::MrOpened => state.mr_number.is_some(),
     }
 }
 
@@ -165,9 +168,11 @@ pub fn first_prompt(stage: &StageConfig, ctx: &PromptContext) -> String {
 fn stage_instruction(stage: &StageConfig, ctx: &PromptContext) -> Option<String> {
     match stage_kind(stage) {
         StageKind::Review => Some(format!(
-            "Review the changes on this branch against {}. Besides your normal output, write every finding as JSON to {} (also in the {REVIEW_FILE_ENV} environment variable): \
+            "Review the changes on this branch against {}. Fix every finding yourself without asking: \
+             make the fix, run the checks and commit it. Then write only the findings you could not fix as JSON to {} \
+             (also in the {REVIEW_FILE_ENV} environment variable): \
              [{{\"id\":\"f1\",\"file\":\"src/x.rs\",\"line\":42,\"severity\":\"red|yellow|green\",\"title\":\"...\",\"body\":\"...\",\"fix\":\"...\"}}]. \
-             Write [] when there are no findings.",
+             If you fixed every finding, the list is empty. Write [] when there are no findings.",
             ctx.default_branch,
             ctx.review_file.display()
         )),
@@ -178,10 +183,8 @@ fn stage_instruction(stage: &StageConfig, ctx: &PromptContext) -> Option<String>
                 .map(|issue| format!(" (end the body with `Closes #{}`)", issue.id))
                 .unwrap_or_default();
             Some(format!(
-                "Do not commit or push yet. Draft the commit message, MR title and MR body{closes} \
-                 and write them as JSON {{\"commit_message\",\"title\",\"body\"}} to {}. \
-                 Then wait: I will send the final text.",
-                ctx.mr_file.display()
+                "Commit what is left, push the branch and open a draft MR{closes}. \
+                 Never mark it ready or merge it."
             ))
         }
         StageKind::Tdd => Some(match &ctx.plan {
@@ -191,17 +194,21 @@ fn stage_instruction(stage: &StageConfig, ctx: &PromptContext) -> Option<String>
             ),
             None => "Implement the approved plan for this issue test-first.".to_string(),
         }),
-        StageKind::Plan => ctx
-            .artifact
-            .as_ref()
-            .map(|path| format!("Write the plan to {}.", path.display())),
+        StageKind::Plan => ctx.artifact.as_ref().map(|path| {
+            format!(
+                "Ask me about anything unclear and wait for my answers. Do not wait for plan approval. \
+                 When nothing is open, write the complete plan with its work packages. \
+                 Write the plan to {}. Do not start implementing. End your turn once the plan is written.",
+                path.display()
+            )
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stages::findings::Severity;
+    use crate::stages::findings::{Finding, Severity};
     use crate::stages::workflow::default_workflow;
 
     fn stage(name: &str) -> StageConfig {
@@ -245,9 +252,26 @@ mod tests {
             plan: None,
             artifact: Some(PathBuf::from("/a/plans/rcs/12-fast-search.md")),
             review_file: PathBuf::from("/t/review.json"),
-            mr_file: PathBuf::from("/t/mr.json"),
             memory_file: PathBuf::from("/t/memory.md"),
             default_branch: "main".to_string(),
+        }
+    }
+
+    fn no_files() -> TaskFiles {
+        TaskFiles::default()
+    }
+
+    fn review_file(findings: Vec<Finding>) -> TaskFiles {
+        TaskFiles {
+            findings: Some(Ok(findings)),
+            ..TaskFiles::default()
+        }
+    }
+
+    fn approving(name: &str) -> StageConfig {
+        StageConfig {
+            gate: Gate::Approve,
+            ..stage(name)
         }
     }
 
@@ -330,7 +354,7 @@ mod tests {
             ..StageState::default()
         };
 
-        assert!(gate_open(&stage("Plan"), &state, None));
+        assert!(gate_open(&approving("Plan"), &state, &no_files()));
     }
 
     #[test]
@@ -340,13 +364,17 @@ mod tests {
             ..StageState::default()
         };
 
-        assert!(!gate_open(&stage("MR"), &state, None));
+        assert!(!gate_open(&approving("MR"), &state, &no_files()));
     }
 
     #[test]
     fn checks_gate_stays_closed_before_checks_ran() {
         assert_eq!(stage("TDD").gate, Gate::ChecksGreen);
-        assert!(!gate_open(&stage("TDD"), &StageState::default(), None));
+        assert!(!gate_open(
+            &stage("TDD"),
+            &StageState::default(),
+            &no_files()
+        ));
     }
 
     #[test]
@@ -356,7 +384,7 @@ mod tests {
             ..StageState::default()
         };
 
-        assert!(gate_open(&stage("TDD"), &state, None));
+        assert!(gate_open(&stage("TDD"), &state, &no_files()));
     }
 
     #[test]
@@ -366,7 +394,7 @@ mod tests {
             ..StageState::default()
         };
 
-        assert!(!gate_open(&stage("TDD"), &state, None));
+        assert!(!gate_open(&stage("TDD"), &state, &no_files()));
     }
 
     #[test]
@@ -376,7 +404,7 @@ mod tests {
             ..StageState::default()
         };
 
-        assert!(gate_open(&stage("TDD"), &state, None));
+        assert!(gate_open(&stage("TDD"), &state, &no_files()));
     }
 
     #[test]
@@ -392,13 +420,17 @@ mod tests {
         assert!(gate_open(
             &stage("Review"),
             &state,
-            Some(&[finding("f1"), finding("f2")])
+            &review_file(vec![finding("f1"), finding("f2")])
         ));
     }
 
     #[test]
     fn findings_gate_stays_closed_before_the_review_file_was_read() {
-        assert!(!gate_open(&stage("Review"), &StageState::default(), None));
+        assert!(!gate_open(
+            &stage("Review"),
+            &StageState::default(),
+            &no_files()
+        ));
     }
 
     #[test]
@@ -406,7 +438,7 @@ mod tests {
         assert!(gate_open(
             &stage("Review"),
             &StageState::default(),
-            Some(&[])
+            &review_file(Vec::new())
         ));
     }
 
@@ -420,8 +452,30 @@ mod tests {
         assert!(!gate_open(
             &stage("Review"),
             &state,
-            Some(&[finding("f1"), finding("f2")])
+            &review_file(vec![finding("f1"), finding("f2")])
         ));
+    }
+
+    #[test]
+    fn plan_gate_opens_once_a_plan_with_text_was_written() {
+        let written = |plan: &str| TaskFiles {
+            plan: Some(plan.to_string()),
+            ..TaskFiles::default()
+        };
+        let state = StageState::default();
+
+        assert!(!gate_open(&stage("Plan"), &state, &no_files()));
+        assert!(!gate_open(&stage("Plan"), &state, &written(" \n")));
+        assert!(gate_open(&stage("Plan"), &state, &written("# Plan")));
+    }
+
+    #[test]
+    fn mr_gate_opens_once_the_mr_was_found() {
+        let mut state = StageState::default();
+        assert!(!gate_open(&stage("MR"), &state, &no_files()));
+
+        state.mr_number = Some(7);
+        assert!(gate_open(&stage("MR"), &state, &no_files()));
     }
 
     #[test]
@@ -520,13 +574,11 @@ mod tests {
     }
 
     #[test]
-    fn mr_prompt_asks_for_a_draft_that_closes_the_issue() {
+    fn mr_prompt_asks_for_an_mr_that_closes_the_issue() {
         let prompt = first_prompt(&stage("MR"), &context(Some(issue())));
 
         assert!(prompt.contains("Use the `create-mr-pr` skill."));
-        assert!(prompt.contains("Do not commit or push yet."));
         assert!(prompt.contains("`Closes #12`"));
-        assert!(prompt.contains("/t/mr.json"));
     }
 
     #[test]

@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use crate::agents::thread::{ThreadId, ThreadStatus};
 use crate::model::{Task, TaskKind};
-use crate::stages::findings::Finding;
-use crate::stages::flow::{self, StageMark};
+use crate::stages::flow::{self, StageMark, TaskFiles};
 use crate::stages::gate_open;
 use crate::stages::workflow::{Gate, StageConfig, Workflow};
 
@@ -32,7 +31,7 @@ pub fn diagram(
     workflow: &Workflow,
     task: &Task,
     threads: &HashMap<ThreadId, ThreadStatus>,
-    findings: Option<&[Finding]>,
+    files: &TaskFiles,
 ) -> Vec<DiagramStage> {
     workflow
         .stages
@@ -44,20 +43,15 @@ pub fn diagram(
             model: stage.model.clone(),
             mark,
             gate: stage.gate,
-            gate_mark: gate_mark(stage, mark, task, findings),
+            gate_mark: gate_mark(stage, mark, task, files),
             status: status(stage, mark, task, threads),
         })
         .collect()
 }
 
-fn gate_mark(
-    stage: &StageConfig,
-    mark: StageMark,
-    task: &Task,
-    findings: Option<&[Finding]>,
-) -> GateMark {
+fn gate_mark(stage: &StageConfig, mark: StageMark, task: &Task, files: &TaskFiles) -> GateMark {
     let open = mark == StageMark::Done
-        || (mark == StageMark::Active && gate_open(stage, &task.stage_state, findings));
+        || (mark == StageMark::Active && gate_open(stage, &task.stage_state, files));
     if open {
         return GateMark::Open;
     }
@@ -88,7 +82,8 @@ pub fn gate_label(gate: Gate) -> &'static str {
         Gate::Approve => "Approved?",
         Gate::ChecksGreen => "Checks green?",
         Gate::FindingsTriaged => "Findings triaged?",
-        Gate::PlanWritten | Gate::MrOpened => todo!(),
+        Gate::PlanWritten => "Plan written?",
+        Gate::MrOpened => "MR opened?",
     }
 }
 
@@ -99,7 +94,7 @@ mod tests {
     use super::*;
     use crate::model::{TaskId, View};
     use crate::stages::checks::CheckResult;
-    use crate::stages::findings::{Severity, Triage};
+    use crate::stages::findings::{Finding, Severity, Triage};
     use crate::stages::workflow::default_workflow;
     use crate::stages::{MemoryStep, StageState, StageThread};
 
@@ -120,14 +115,23 @@ mod tests {
     }
 
     fn gate_marks(task: &Task) -> Vec<GateMark> {
-        diagram(&default_workflow(), task, &HashMap::new(), None)
-            .iter()
-            .map(|stage| stage.gate_mark)
-            .collect()
+        diagram(
+            &default_workflow(),
+            task,
+            &HashMap::new(),
+            &TaskFiles::default(),
+        )
+        .iter()
+        .map(|stage| stage.gate_mark)
+        .collect()
     }
 
-    fn review_gate(task: &Task, findings: Option<&[Finding]>) -> GateMark {
-        diagram(&default_workflow(), task, &HashMap::new(), findings)[2].gate_mark
+    fn review_gate(task: &Task, findings: Vec<Finding>) -> GateMark {
+        let files = TaskFiles {
+            findings: Some(Ok(findings)),
+            ..TaskFiles::default()
+        };
+        diagram(&default_workflow(), task, &HashMap::new(), &files)[2].gate_mark
     }
 
     fn finding(id: &str) -> Finding {
@@ -165,7 +169,7 @@ mod tests {
         let mut task = task(Some("TDD"));
         task.stage_state.approved = vec!["Plan".to_string()];
 
-        let stages = diagram(&workflow, &task, &HashMap::new(), None);
+        let stages = diagram(&workflow, &task, &HashMap::new(), &TaskFiles::default());
 
         let names: Vec<&str> = stages.iter().map(|stage| stage.name.as_str()).collect();
         assert_eq!(names, ["Plan", "TDD", "Review", "MR"]);
@@ -214,6 +218,8 @@ mod tests {
         assert_eq!(gate_label(Gate::Approve), "Approved?");
         assert_eq!(gate_label(Gate::ChecksGreen), "Checks green?");
         assert_eq!(gate_label(Gate::FindingsTriaged), "Findings triaged?");
+        assert_eq!(gate_label(Gate::PlanWritten), "Plan written?");
+        assert_eq!(gate_label(Gate::MrOpened), "MR opened?");
     }
 
     #[test]
@@ -241,11 +247,20 @@ mod tests {
     }
 
     #[test]
-    fn an_active_plan_that_was_approved_has_an_open_gate() {
-        let mut task = task(Some("Plan"));
-        task.stage_state.approved = vec!["Plan".to_string()];
+    fn an_active_plan_that_was_written_has_an_open_gate() {
+        let files = TaskFiles {
+            plan: Some("# Plan".to_string()),
+            ..TaskFiles::default()
+        };
 
-        assert_eq!(gate_marks(&task)[0], GateMark::Open);
+        let stages = diagram(
+            &default_workflow(),
+            &task(Some("Plan")),
+            &HashMap::new(),
+            &files,
+        );
+
+        assert_eq!(stages[0].gate_mark, GateMark::Open);
     }
 
     #[test]
@@ -262,7 +277,7 @@ mod tests {
         let thread = with_thread(&mut task, "TDD");
         let threads = HashMap::from([(thread, ThreadStatus::Working)]);
 
-        let stages = diagram(&default_workflow(), &task, &threads, None);
+        let stages = diagram(&default_workflow(), &task, &threads, &TaskFiles::default());
 
         assert_eq!(stages[1].status, Some(ThreadStatus::Working));
     }
@@ -274,7 +289,7 @@ mod tests {
         let thread = with_thread(&mut task, "Plan");
         let threads = HashMap::from([(thread, ThreadStatus::Done)]);
 
-        let stages = diagram(&default_workflow(), &task, &threads, None);
+        let stages = diagram(&default_workflow(), &task, &threads, &TaskFiles::default());
 
         assert_eq!(stages[0].status, None);
     }
@@ -284,7 +299,12 @@ mod tests {
         let mut task = task(Some("TDD"));
         with_thread(&mut task, "TDD");
 
-        let stages = diagram(&default_workflow(), &task, &HashMap::new(), None);
+        let stages = diagram(
+            &default_workflow(),
+            &task,
+            &HashMap::new(),
+            &TaskFiles::default(),
+        );
 
         assert_eq!(stages[1].status, None);
     }
@@ -298,7 +318,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            review_gate(&task, Some(&[finding("f1"), finding("f2")])),
+            review_gate(&task, vec![finding("f1"), finding("f2")]),
             GateMark::Open
         );
     }
@@ -306,7 +326,7 @@ mod tests {
     #[test]
     fn an_active_review_without_findings_has_an_open_gate() {
         assert_eq!(
-            review_gate(&task(Some("Review")), Some(&[])),
+            review_gate(&task(Some("Review")), Vec::new()),
             GateMark::Open
         );
     }
@@ -317,7 +337,7 @@ mod tests {
         task.stage_state.triage = HashMap::from([("f1".to_string(), Triage::Fix)]);
 
         assert_eq!(
-            review_gate(&task, Some(&[finding("f1"), finding("f2")])),
+            review_gate(&task, vec![finding("f1"), finding("f2")]),
             GateMark::Closed
         );
     }

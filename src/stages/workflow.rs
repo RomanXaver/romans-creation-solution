@@ -70,7 +70,7 @@ pub fn default_workflow() -> Workflow {
                 "plan",
                 "fable",
                 Some("plans/{repo}/{issue}.md"),
-                Gate::Approve,
+                Gate::PlanWritten,
                 false,
             ),
             stage("TDD", "tdd", "opus", None, Gate::ChecksGreen, false),
@@ -82,7 +82,7 @@ pub fn default_workflow() -> Workflow {
                 Gate::FindingsTriaged,
                 true,
             ),
-            stage("MR", "create-mr-pr", "sonnet", None, Gate::Approve, false),
+            stage("MR", "create-mr-pr", "sonnet", None, Gate::MrOpened, false),
         ],
     }
 }
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn default_plan_stage_writes_the_plan_and_waits_for_approval() {
+    fn default_plan_stage_moves_on_once_the_plan_is_written() {
         let workflow = default_workflow();
         let plan = stage_named(&workflow, "Plan");
 
@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(plan.agent, "claude");
         assert_eq!(plan.model.as_deref(), Some("fable"));
         assert_eq!(plan.artifact.as_deref(), Some("plans/{repo}/{issue}.md"));
-        assert_eq!(plan.gate, Gate::Approve);
+        assert_eq!(plan.gate, Gate::PlanWritten);
     }
 
     #[test]
@@ -199,13 +199,13 @@ mod tests {
     }
 
     #[test]
-    fn default_mr_stage_opens_the_mr_after_approval() {
+    fn default_mr_stage_waits_until_the_mr_is_opened() {
         let workflow = default_workflow();
         let mr = stage_named(&workflow, "MR");
 
         assert_eq!(mr.skill, "create-mr-pr");
         assert_eq!(mr.model.as_deref(), Some("sonnet"));
-        assert_eq!(mr.gate, Gate::Approve);
+        assert_eq!(mr.gate, Gate::MrOpened);
     }
 
     #[test]

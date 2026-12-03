@@ -9,13 +9,6 @@ use crate::worktree::slugify;
 
 const FRONTMATTER_FENCE: &str = "---";
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct MrDraft {
-    pub commit_message: String,
-    pub title: String,
-    pub body: String,
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryFolder {
@@ -29,19 +22,6 @@ pub struct MemoryDraft {
     pub folder: MemoryFolder,
     pub slug: String,
     pub text: String,
-}
-
-pub fn read_mr_draft(path: &Path) -> Result<MrDraft> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
-}
-
-pub fn open_mr_prompt(draft: &MrDraft) -> String {
-    format!(
-        "Use the create-mr-pr skill now, with exactly this commit message, MR title and MR body:\n\n\
-         Commit message:\n{}\n\nMR title:\n{}\n\nMR body:\n{}",
-        draft.commit_message, draft.title, draft.body
-    )
 }
 
 pub fn memory_prompt(memory_file: &Path) -> String {
@@ -156,51 +136,6 @@ Both streams go to one pipe so the order stays right.
             slug: "use-pipes".to_string(),
             text: DECISION.to_string(),
         }
-    }
-
-    #[test]
-    fn mr_draft_file_is_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(
-            dir.path(),
-            "mr.json",
-            r#"{"commit_message":"feat(stages): add gates","title":"feat(stages): add gates","body":"Gates.\n\nCloses #12"}"#,
-        );
-
-        assert_eq!(
-            read_mr_draft(&path).unwrap(),
-            MrDraft {
-                commit_message: "feat(stages): add gates".to_string(),
-                title: "feat(stages): add gates".to_string(),
-                body: "Gates.\n\nCloses #12".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn broken_mr_draft_is_an_error_naming_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(dir.path(), "mr.json", r#"{"title":"x"}"#);
-
-        let error = read_mr_draft(&path).unwrap_err();
-
-        assert!(format!("{error:#}").contains("mr.json"));
-    }
-
-    #[test]
-    fn open_mr_prompt_passes_the_exact_texts() {
-        let prompt = open_mr_prompt(&MrDraft {
-            commit_message: "feat(stages): add gates".to_string(),
-            title: "feat(stages): add the gates".to_string(),
-            body: "Gates.\n\nCloses #12".to_string(),
-        });
-
-        assert!(prompt.starts_with(
-            "Use the create-mr-pr skill now, with exactly this commit message, MR title and MR body:"
-        ));
-        assert!(prompt.contains("feat(stages): add gates"));
-        assert!(prompt.contains("feat(stages): add the gates"));
-        assert!(prompt.contains("Gates.\n\nCloses #12"));
     }
 
     #[test]

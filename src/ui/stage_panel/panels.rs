@@ -115,7 +115,7 @@ impl StagePanel {
                 )
             })
             .child(checks)
-            .when(!gate_open(stage, state, None), |this| {
+            .when(!gate_open(stage, state, &self.files), |this| {
                 this.child(muted("Next unlocks when all checks pass", cx))
             })
             .into_any_element()
@@ -209,7 +209,7 @@ impl StagePanel {
                     .enumerate()
                     .map(|(index, finding)| self.render_finding(index, finding, cx)),
             )
-            .when(!gate_open(stage, state, Some(findings)), |this| {
+            .when(!gate_open(stage, state, &self.files), |this| {
                 this.child(muted("Next unlocks when every finding is triaged", cx))
             })
             .into_any_element()
@@ -286,49 +286,15 @@ impl StagePanel {
     }
 
     pub(super) fn render_mr(&self, cx: &Context<Self>) -> AnyElement {
-        match &self.files.mr_draft {
-            None => return muted("Waiting for the MR draft\u{2026}", cx),
-            Some(Err(error)) => return muted(format!("Could not read the MR draft: {error}"), cx),
-            Some(Ok(_)) => {}
-        }
+        let status = match self.task.stage_state.mr_number {
+            Some(number) => format!("Merge request !{number} is open"),
+            None => "Waiting for the merge request\u{2026}".to_string(),
+        };
         v_flex()
             .gap_2()
-            .child(self.render_mr_inputs(cx))
-            .child(self.render_open_mr(cx))
-            .children(self.mr_status().map(|status| muted(status, cx)))
+            .child(muted(status, cx))
             .children(self.render_memory(cx))
             .into_any_element()
-    }
-
-    fn render_mr_inputs(&self, cx: &Context<Self>) -> impl IntoElement {
-        let inputs = &self.mr_inputs;
-        v_flex()
-            .gap_2()
-            .child(label("Commit message", cx))
-            .child(Textarea::new(&inputs.commit_message))
-            .child(label("Title", cx))
-            .child(Input::new(&inputs.title))
-            .child(label("Description", cx))
-            .child(Textarea::new(&inputs.body))
-    }
-
-    fn render_open_mr(&self, cx: &Context<Self>) -> impl IntoElement {
-        let sent = self.task.stage_state.mr_sent;
-        Button::new("open-mr")
-            .label("Commit & open MR")
-            .small()
-            .primary()
-            .disabled(sent)
-            .on_click(cx.listener(|this, _, _, cx| this.open_mr(cx)))
-    }
-
-    fn mr_status(&self) -> Option<String> {
-        let state = &self.task.stage_state;
-        match (state.mr_sent, state.mr_number) {
-            (_, Some(number)) => Some(format!("Merge request !{number} is open")),
-            (true, None) => Some("Waiting for the merge request\u{2026}".to_string()),
-            (false, None) => None,
-        }
     }
 
     fn render_memory(&self, cx: &Context<Self>) -> Option<AnyElement> {

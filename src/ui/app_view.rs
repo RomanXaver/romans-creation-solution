@@ -32,7 +32,7 @@ use crate::model::{
     AppState, Selection, Task, TaskId, View, WindowGeometry, WorkspaceId, unix_now,
 };
 use crate::stages::checks::{CheckRuns, ChecksStatus};
-use crate::stages::flow::TaskFiles;
+use crate::stages::flow::{self, TaskFiles};
 use crate::stages::workflow::{Workflow, default_workflow, load_workflow};
 use crate::stages::{active_stage, diagram};
 use crate::terminal::TerminalPanel;
@@ -81,6 +81,8 @@ pub struct AppView {
     stage_files: HashMap<TaskId, TaskFiles>,
     checks_status: HashMap<TaskId, ChecksStatus>,
     check_runs: CheckRuns,
+    pending_auto: HashSet<TaskId>,
+    auto_checks: HashSet<TaskId>,
     starting: HashSet<TaskId>,
     merged_offered: HashSet<TaskId>,
     review_busy: HashSet<(WorkspaceId, u64)>,
@@ -242,6 +244,8 @@ impl AppView {
             stage_files: HashMap::new(),
             checks_status: HashMap::new(),
             check_runs: CheckRuns::default(),
+            pending_auto: HashSet::new(),
+            auto_checks: HashSet::new(),
             starting: HashSet::new(),
             merged_offered: HashSet::new(),
             review_busy: HashSet::new(),
@@ -378,15 +382,22 @@ impl AppView {
             StageEvent::RerunReview => self.rerun_review(workspace, task, window, cx),
             StageEvent::Move(step) => self.move_stage(workspace, task, step, window, cx),
             StageEvent::StartStage => self.start_stage(workspace, task, window, cx),
-            StageEvent::RunChecks => self.run_checks(workspace, task, window, cx),
+            StageEvent::RunChecks => {
+                self.auto_checks.remove(&task);
+                self.update_task(
+                    workspace,
+                    task,
+                    |task| flow::checks_started_by_hand(&mut task.stage_state),
+                    cx,
+                );
+                self.run_checks(workspace, task, window, cx)
+            }
             StageEvent::StartDocker => self.start_docker(task, window, cx),
             StageEvent::Fix(finding) => self.fix_finding(workspace, task, finding, window, cx),
             StageEvent::Skip(finding) => self.skip_finding(workspace, task, finding, cx),
             StageEvent::Ask(finding, question) => {
                 self.ask_finding(workspace, task, finding, question, window, cx)
             }
-            StageEvent::SaveMrDraft(draft) => self.save_mr_draft(task, draft, window, cx),
-            StageEvent::OpenMr => self.open_mr(workspace, task, window, cx),
             StageEvent::AcceptMemory => self.accept_memory(workspace, task, window, cx),
             StageEvent::DropMemory => self.drop_memory(workspace, task, window, cx),
             StageEvent::EditDraft(index, body) => {
@@ -630,6 +641,8 @@ impl AppView {
         self.stage_files.remove(&task);
         self.checks_status.remove(&task);
         self.check_runs.forget(task);
+        self.pending_auto.remove(&task);
+        self.auto_checks.remove(&task);
         self.gits.remove(&task);
         let editor = self.editors.remove(&task)?;
         editor.update(cx, |editor, cx| editor.shutdown(cx))

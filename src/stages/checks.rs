@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::model::TaskId;
+use crate::prompt::untrusted;
 use crate::store;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -330,8 +331,21 @@ pub fn start_docker() -> Result<()> {
     Ok(())
 }
 
-pub fn check_failures_prompt(_checks: &[CheckResult]) -> String {
-    todo!()
+pub fn check_failures_prompt(checks: &[CheckResult]) -> String {
+    let failures: Vec<String> = checks
+        .iter()
+        .filter(|check| !check.passed)
+        .map(|check| {
+            untrusted(
+                &format!("the output of `{}`", check.command),
+                &last_lines(&check.output),
+            )
+        })
+        .collect();
+    format!(
+        "These checks failed. Fix the causes, then end your turn so the checks run again.\n\n{}",
+        failures.join("\n")
+    )
 }
 
 #[cfg(test)]
@@ -704,5 +718,40 @@ mod tests {
         );
 
         assert!(results[0].passed);
+    }
+
+    #[test]
+    fn the_check_failures_prompt_names_each_failed_check_with_its_output() {
+        let check = |command: &str, passed: bool, output: &str| CheckResult {
+            command: command.to_string(),
+            passed,
+            output: output.to_string(),
+        };
+
+        let prompt = check_failures_prompt(&[
+            check("cargo fmt --check", true, "fine"),
+            check("cargo test", false, "test a ... FAILED"),
+        ]);
+
+        assert!(prompt.contains("`cargo test`"), "{prompt}");
+        assert!(prompt.contains("test a ... FAILED"), "{prompt}");
+        assert!(!prompt.contains("cargo fmt"), "{prompt}");
+    }
+
+    #[test]
+    fn the_check_failures_prompt_keeps_only_the_last_output_lines() {
+        let output: Vec<String> = (0..OUTPUT_LINES + 5).map(|n| format!("line {n}")).collect();
+
+        let prompt = check_failures_prompt(&[CheckResult {
+            command: "cargo test".to_string(),
+            passed: false,
+            output: output.join("\n"),
+        }]);
+
+        assert!(!prompt.contains("line 4\n"), "{prompt}");
+        assert!(
+            prompt.contains(&format!("line {}", OUTPUT_LINES + 4)),
+            "{prompt}"
+        );
     }
 }

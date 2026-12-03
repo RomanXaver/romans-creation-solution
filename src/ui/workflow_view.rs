@@ -63,7 +63,7 @@ impl WorkflowView {
             panel.workflow(),
             panel.task(),
             panel.threads(),
-            panel.files().findings(),
+            panel.files(),
             move |event, _, cx| entity.update(cx, |panel, cx| panel.request(event, cx)),
         );
         h_flex()
@@ -199,7 +199,7 @@ impl Render for WorkflowView {
             panel.workflow(),
             panel.task(),
             panel.threads(),
-            panel.files().findings(),
+            panel.files(),
         );
         let finished = diagram::finished(panel.task());
         v_flex()

@@ -17,8 +17,6 @@ use crate::agents::thread::{ThreadId, ThreadStatus};
 use crate::model::{Task, TaskKind};
 use crate::provider::ReviewVerdict;
 use crate::stages::checks::ChecksStatus;
-use crate::stages::drafts::MrDraft;
-use crate::stages::findings::Finding;
 use crate::stages::flow::{self, StageMark, StagePaths, TaskFiles};
 use crate::stages::workflow::Workflow;
 use crate::stages::{StageKind, StageMove, active_stage, stage_kind};
@@ -38,8 +36,6 @@ pub enum StageEvent {
     Fix(String),
     Skip(String),
     Ask(String, String),
-    SaveMrDraft(MrDraft),
-    OpenMr,
     AcceptMemory,
     DropMemory,
     EditDraft(usize, String),
@@ -55,12 +51,6 @@ enum Asking {
     Draft(usize),
 }
 
-struct MrInputs {
-    commit_message: Entity<TextareaState>,
-    title: Entity<InputState>,
-    body: Entity<TextareaState>,
-}
-
 pub struct StagePanel {
     task: Task,
     threads: HashMap<ThreadId, ThreadStatus>,
@@ -72,9 +62,6 @@ pub struct StagePanel {
     plan_input: Entity<TextareaState>,
     plan_loaded: Option<String>,
     plan_save: gpui_kit::Task<()>,
-    mr_inputs: MrInputs,
-    mr_loaded: Option<MrDraft>,
-    mr_save: gpui_kit::Task<()>,
     asking: Option<Asking>,
     ask_input: Entity<InputState>,
     review_inputs: review::ReviewInputs,
@@ -86,31 +73,12 @@ impl EventEmitter<StageEvent> for StagePanel {}
 impl StagePanel {
     pub fn new(task: &Task, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let plan_input = cx.new(|cx| TextareaState::new(window, cx));
-        let mr_inputs = MrInputs {
-            commit_message: cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6)),
-            title: cx.new(|cx| InputState::new(window, cx)),
-            body: cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12)),
-        };
         let ask_input = cx.new(|cx| InputState::new(window, cx).placeholder("Your question"));
-        let on_mr_change = |this: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
-            if matches!(event, InputEvent::Change) {
-                this.schedule_mr_save(cx);
-            }
-        };
         let subscriptions = vec![
             cx.subscribe_in(&plan_input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.schedule_plan_save(window, cx);
                 }
-            }),
-            cx.subscribe(&mr_inputs.commit_message, move |this, _, event, cx| {
-                on_mr_change(this, event, cx)
-            }),
-            cx.subscribe(&mr_inputs.title, move |this, _, event, cx| {
-                on_mr_change(this, event, cx)
-            }),
-            cx.subscribe(&mr_inputs.body, move |this, _, event, cx| {
-                on_mr_change(this, event, cx)
             }),
             cx.subscribe(&ask_input, |this, _, event, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -131,9 +99,6 @@ impl StagePanel {
             plan_input,
             plan_loaded: None,
             plan_save: gpui_kit::Task::ready(()),
-            mr_inputs,
-            mr_loaded: None,
-            mr_save: gpui_kit::Task::ready(()),
             asking: None,
             ask_input,
             review_inputs,
@@ -173,12 +138,6 @@ impl StagePanel {
                 .update(cx, |input, cx| input.set_value(text, window, cx));
             self.plan_loaded = files.plan.clone();
         }
-        if files.mr_draft() != self.mr_loaded.as_ref() {
-            if let Some(draft) = files.mr_draft() {
-                self.fill_mr_inputs(draft, window, cx);
-            }
-            self.mr_loaded = files.mr_draft().cloned();
-        }
         self.paths = Some(paths);
         self.files = files;
         cx.notify();
@@ -209,19 +168,6 @@ impl StagePanel {
         cx.emit(event);
     }
 
-    fn fill_mr_inputs(&self, draft: &MrDraft, window: &mut Window, cx: &mut Context<Self>) {
-        let inputs = &self.mr_inputs;
-        inputs.commit_message.update(cx, |input, cx| {
-            input.set_value(draft.commit_message.clone(), window, cx)
-        });
-        inputs.title.update(cx, |input, cx| {
-            input.set_value(draft.title.clone(), window, cx)
-        });
-        inputs.body.update(cx, |input, cx| {
-            input.set_value(draft.body.clone(), window, cx)
-        });
-    }
-
     fn schedule_plan_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plan_save = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
@@ -249,41 +195,10 @@ impl StagePanel {
         .detach();
     }
 
-    fn mr_draft(&self, cx: &Context<Self>) -> MrDraft {
-        let inputs = &self.mr_inputs;
-        MrDraft {
-            commit_message: inputs.commit_message.read(cx).value().to_string(),
-            title: inputs.title.read(cx).value().to_string(),
-            body: inputs.body.read(cx).value().to_string(),
-        }
-    }
-
-    fn schedule_mr_save(&mut self, cx: &mut Context<Self>) {
-        self.mr_save = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            let _ = this.update(cx, |this, cx| this.save_mr_draft(cx));
-        });
-    }
-
-    fn save_mr_draft(&mut self, cx: &mut Context<Self>) {
-        let draft = self.mr_draft(cx);
-        if self.mr_loaded.as_ref() == Some(&draft) {
-            return;
-        }
-        self.mr_loaded = Some(draft.clone());
-        cx.emit(StageEvent::SaveMrDraft(draft));
-    }
-
     fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plan_save = gpui_kit::Task::ready(());
         self.save_plan(window, cx);
         cx.emit(StageEvent::Approve);
-    }
-
-    fn open_mr(&mut self, cx: &mut Context<Self>) {
-        self.mr_save = gpui_kit::Task::ready(());
-        self.save_mr_draft(cx);
-        cx.emit(StageEvent::OpenMr);
     }
 
     fn ask(&mut self, asking: Asking, window: &mut Window, cx: &mut Context<Self>) {
@@ -366,7 +281,7 @@ impl StagePanel {
             &self.workflow,
             &self.task,
             &self.threads,
-            self.files.findings(),
+            &self.files,
             move |event, _, cx| panel.update(cx, |panel, cx| panel.request(event, cx)),
         );
         v_flex()
@@ -398,7 +313,7 @@ pub fn stage_controls(
     workflow: &Workflow,
     task: &Task,
     threads: &HashMap<ThreadId, ThreadStatus>,
-    findings: Option<&[Finding]>,
+    files: &TaskFiles,
     on_event: impl Fn(StageEvent, &mut Window, &mut App) + Clone + 'static,
 ) -> StageControls {
     let stage = active_stage(workflow, task);
@@ -408,7 +323,7 @@ pub fn stage_controls(
             .label(label)
             .xsmall()
             .outline()
-            .disabled(!flow::can_move(step, stage, &task.stage_state, findings))
+            .disabled(!flow::can_move(step, stage, &task.stage_state, files))
             .on_click(move |_, window, cx| on_event(StageEvent::Move(step), window, cx))
     };
     let moves = h_flex()

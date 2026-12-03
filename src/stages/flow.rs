@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::checks::ChecksStatus;
-use super::drafts::{MemoryDraft, MrDraft, read_memory_draft, read_mr_draft};
+use super::drafts::{MemoryDraft, read_memory_draft};
 use super::findings::{Finding, Triage, read_findings, relative_to};
 use super::workflow::{StageConfig, Workflow, artifact_path};
 use super::{
-    IssueRef, MemoryStep, PromptContext, REVIEW_FILE_ENV, StageKind, StageMove, StageState,
-    StageThread, active_stage, first_prompt, gate_open, move_stage, stage_kind, task_files_dir,
+    IssueRef, MAX_CHECK_RETRIES, MemoryStep, PromptContext, REVIEW_FILE_ENV, StageKind, StageMove,
+    StageState, StageThread, active_stage, first_prompt, gate_open, move_stage, stage_kind,
+    task_files_dir,
 };
 use crate::agents::thread::{ThreadId, ThreadOptions, ThreadStatus};
 use crate::inbox::TaskFacts;
@@ -57,7 +58,6 @@ pub struct StagePaths {
     pub files_dir: PathBuf,
     pub plan: Option<PathBuf>,
     pub review_file: PathBuf,
-    pub mr_file: PathBuf,
     pub memory_file: PathBuf,
 }
 
@@ -65,17 +65,12 @@ pub struct StagePaths {
 pub struct TaskFiles {
     pub plan: Option<String>,
     pub findings: Option<Result<Vec<Finding>, String>>,
-    pub mr_draft: Option<Result<MrDraft, String>>,
     pub memory: Option<MemoryDraft>,
 }
 
 impl TaskFiles {
     pub fn findings(&self) -> Option<&[Finding]> {
         self.findings.as_ref()?.as_deref().ok()
-    }
-
-    pub fn mr_draft(&self) -> Option<&MrDraft> {
-        self.mr_draft.as_ref()?.as_ref().ok()
     }
 }
 
@@ -164,7 +159,7 @@ pub fn record_new_thread(
 pub fn turn_follow_up(kind: StageKind, state: &StageState) -> TurnFollowUp {
     match kind {
         StageKind::Tdd => TurnFollowUp::RunChecks,
-        StageKind::Mr if state.mr_sent && state.mr_number.is_none() => TurnFollowUp::FindMr,
+        StageKind::Mr if state.mr_number.is_none() => TurnFollowUp::FindMr,
         _ => TurnFollowUp::None,
     }
 }
@@ -174,7 +169,7 @@ pub fn memory_proposed(state: &StageState, has_memory_draft: bool) -> bool {
 }
 
 pub fn record_mr_found(state: &mut StageState, number: u64) -> bool {
-    if !state.mr_sent || state.mr_number.is_some() {
+    if state.mr_number.is_some() {
         return false;
     }
     state.mr_number = Some(number);
@@ -216,13 +211,13 @@ pub fn can_move(
     step: StageMove,
     stage: Option<&StageConfig>,
     state: &StageState,
-    findings: Option<&[Finding]>,
+    files: &TaskFiles,
 ) -> bool {
     let Some(stage) = stage else {
         return false;
     };
     match step {
-        StageMove::Next => gate_open(stage, state, findings),
+        StageMove::Next => gate_open(stage, state, files),
         StageMove::Back | StageMove::Skip => true,
     }
 }
@@ -240,10 +235,10 @@ pub fn apply_move(
     workflow: &Workflow,
     task: &mut Task,
     step: StageMove,
-    findings: Option<&[Finding]>,
+    files: &TaskFiles,
 ) -> bool {
     let stage = active_stage(workflow, task);
-    if !can_move(step, stage, &task.stage_state, findings) {
+    if !can_move(step, stage, &task.stage_state, files) {
         return false;
     }
     let Some(target) = move_stage(workflow, task.stage.as_deref(), step) else {
@@ -297,7 +292,6 @@ pub fn stage_paths(
     StagePaths {
         plan: artifact(StageKind::Plan),
         review_file: artifact(StageKind::Review).unwrap_or_else(|| files_dir.join("review.json")),
-        mr_file: files_dir.join("mr.json"),
         memory_file: files_dir.join("memory.md"),
         files_dir,
     }
@@ -319,7 +313,6 @@ pub fn prompt_context(
         plan: paths.plan.clone(),
         artifact,
         review_file: paths.review_file.clone(),
-        mr_file: paths.mr_file.clone(),
         memory_file: paths.memory_file.clone(),
         default_branch,
     }
@@ -369,7 +362,6 @@ pub fn read_task_files(paths: &StagePaths, worktree: &Path) -> TaskFiles {
         findings: read_or_error(&paths.review_file, |path| {
             Ok(relative_to(read_findings(path)?, worktree))
         }),
-        mr_draft: read_or_error(&paths.mr_file, read_mr_draft),
         memory: read_if_present(&paths.memory_file, read_memory_draft),
     }
 }
@@ -386,27 +378,53 @@ pub fn task_facts(
         open_findings: files
             .findings()
             .map_or(0, |findings| open_findings(findings, &task.stage_state)),
-        has_mr_draft: files.mr_draft().is_some(),
         has_review: files.findings().is_some(),
         reviewer_done,
     }
 }
 
 pub fn auto_step(
-    _workflow: &Workflow,
-    _task: &Task,
-    _files: &TaskFiles,
-    _plan_before: Option<&str>,
+    workflow: &Workflow,
+    task: &Task,
+    files: &TaskFiles,
+    plan_before: Option<&str>,
 ) -> AutoStep {
-    todo!()
+    let Some(stage) = active_stage(workflow, task) else {
+        return AutoStep::Wait;
+    };
+    if workflow.stages.last() == Some(stage) {
+        return AutoStep::Wait;
+    }
+    let kind = stage_kind(stage);
+    let state = &task.stage_state;
+    if gate_open(stage, state, files) {
+        if kind == StageKind::Plan && files.plan.as_deref() == plan_before {
+            return AutoStep::Wait;
+        }
+        return AutoStep::Advance;
+    }
+    if kind != StageKind::Tdd || !a_check_failed(state) {
+        return AutoStep::Wait;
+    }
+    if checks_used_up(state) {
+        return AutoStep::Stop;
+    }
+    AutoStep::SendCheckFailures
 }
 
-pub fn checks_started_by_hand(_state: &mut StageState) {
-    todo!()
+pub fn checks_started_by_hand(state: &mut StageState) {
+    state.check_retries = 0;
 }
 
-pub fn checks_used_up(_state: &StageState) -> bool {
-    todo!()
+pub fn checks_used_up(state: &StageState) -> bool {
+    a_check_failed(state) && state.check_retries >= MAX_CHECK_RETRIES
+}
+
+fn a_check_failed(state: &StageState) -> bool {
+    state
+        .checks
+        .as_ref()
+        .is_some_and(|checks| checks.iter().any(|check| !check.passed))
 }
 
 pub fn next_step(
@@ -518,11 +536,6 @@ mod tests {
         TaskFiles {
             plan: Some("# Plan".to_string()),
             findings: Some(Ok(vec![finding("f1", "a.rs", 1), finding("f2", "b.rs", 2)])),
-            mr_draft: Some(Ok(MrDraft {
-                commit_message: "feat: cart".to_string(),
-                title: "Add cart".to_string(),
-                body: "Closes #12".to_string(),
-            })),
             memory: None,
         }
     }
@@ -773,18 +786,6 @@ mod tests {
     }
 
     #[test]
-    fn an_mr_turn_end_looks_for_the_mr_only_after_it_was_sent_and_until_found() {
-        let mut state = StageState::default();
-        assert_eq!(turn_follow_up(StageKind::Mr, &state), TurnFollowUp::None);
-
-        state.mr_sent = true;
-        assert_eq!(turn_follow_up(StageKind::Mr, &state), TurnFollowUp::FindMr);
-
-        state.mr_number = Some(7);
-        assert_eq!(turn_follow_up(StageKind::Mr, &state), TurnFollowUp::None);
-    }
-
-    #[test]
     fn plan_and_review_turn_ends_only_reload_the_files() {
         let state = StageState::default();
 
@@ -793,26 +794,6 @@ mod tests {
             turn_follow_up(StageKind::Review, &state),
             TurnFollowUp::None
         );
-    }
-
-    #[test]
-    fn a_merge_request_found_before_the_mr_was_sent_changes_nothing() {
-        let mut state = StageState::default();
-
-        assert!(!record_mr_found(&mut state, 7));
-        assert_eq!(state.mr_number, None);
-    }
-
-    #[test]
-    fn the_merge_request_is_recorded_once_after_it_was_sent() {
-        let mut state = StageState {
-            mr_sent: true,
-            ..StageState::default()
-        };
-
-        assert!(record_mr_found(&mut state, 7));
-        assert!(!record_mr_found(&mut state, 8));
-        assert_eq!(state.mr_number, Some(7));
     }
 
     #[test]
@@ -904,41 +885,40 @@ mod tests {
         let tdd = named("TDD");
         let mut state = StageState::default();
 
-        assert!(!can_move(StageMove::Next, Some(&tdd), &state, None));
-        assert!(can_move(StageMove::Skip, Some(&tdd), &state, None));
-        assert!(can_move(StageMove::Back, Some(&tdd), &state, None));
+        let none = TaskFiles::default();
+
+        assert!(!can_move(StageMove::Next, Some(&tdd), &state, &none));
+        assert!(can_move(StageMove::Skip, Some(&tdd), &state, &none));
+        assert!(can_move(StageMove::Back, Some(&tdd), &state, &none));
 
         state.checks = Some(vec![CheckResult {
             command: "cargo test".to_string(),
             passed: true,
             output: String::new(),
         }]);
-        assert!(can_move(StageMove::Next, Some(&tdd), &state, None));
+        assert!(can_move(StageMove::Next, Some(&tdd), &state, &none));
     }
 
     #[test]
     fn nothing_moves_without_an_active_stage() {
         let state = StageState::default();
 
-        assert!(!can_move(StageMove::Skip, None, &state, None));
-        assert!(!can_move(StageMove::Back, None, &state, None));
+        let none = TaskFiles::default();
+
+        assert!(!can_move(StageMove::Skip, None, &state, &none));
+        assert!(!can_move(StageMove::Back, None, &state, &none));
     }
 
     #[test]
     fn next_on_triaged_findings_marks_review_done_and_moves_to_mr() {
         let workflow = default_workflow();
         let mut task = task(Some("Review"));
-        let findings = [finding("f1", "a.rs", 1)];
+        let files = review_file(vec![finding("f1", "a.rs", 1)]);
         task.stage_state
             .triage
             .insert("f1".to_string(), Triage::Skip);
 
-        assert!(apply_move(
-            &workflow,
-            &mut task,
-            StageMove::Next,
-            Some(&findings)
-        ));
+        assert!(apply_move(&workflow, &mut task, StageMove::Next, &files));
 
         assert_eq!(task.stage.as_deref(), Some("MR"));
         assert_eq!(task.stage_state.approved, ["Review"]);
@@ -954,7 +934,7 @@ mod tests {
             &workflow,
             &mut task,
             StageMove::Next,
-            Some(&[finding("f1", "a.rs", 1)])
+            &review_file(vec![finding("f1", "a.rs", 1)])
         ));
 
         assert_eq!(task, before);
@@ -965,7 +945,12 @@ mod tests {
         let workflow = default_workflow();
         let mut task = task(Some("TDD"));
 
-        assert!(apply_move(&workflow, &mut task, StageMove::Skip, None));
+        assert!(apply_move(
+            &workflow,
+            &mut task,
+            StageMove::Skip,
+            &TaskFiles::default()
+        ));
 
         assert_eq!(task.stage.as_deref(), Some("Review"));
         assert!(task.stage_state.approved.is_empty());
@@ -976,7 +961,12 @@ mod tests {
         let workflow = default_workflow();
         let mut task = task(Some("MR"));
 
-        assert!(!apply_move(&workflow, &mut task, StageMove::Skip, None));
+        assert!(!apply_move(
+            &workflow,
+            &mut task,
+            StageMove::Skip,
+            &TaskFiles::default()
+        ));
 
         assert_eq!(task.stage.as_deref(), Some("MR"));
     }
@@ -1038,7 +1028,6 @@ mod tests {
             files_dir: dir.path().to_path_buf(),
             plan: None,
             review_file: dir.path().join("review.json"),
-            mr_file: dir.path().join("mr.json"),
             memory_file: dir.path().join("memory.md"),
         };
         std::fs::write(
@@ -1077,7 +1066,6 @@ mod tests {
             StagePaths {
                 plan: Some(PathBuf::from("/home/me/.agents/plans/shop/12-add-cart.md")),
                 review_file: PathBuf::from("/home/me/.agents/plans/shop/12-add-cart.review.json"),
-                mr_file: task_dir.join("mr.json"),
                 memory_file: task_dir.join("memory.md"),
                 files_dir: task_dir,
             }
@@ -1204,7 +1192,6 @@ mod tests {
 
         assert_eq!(ctx.title, "Add cart");
         assert_eq!(ctx.review_file, paths.review_file);
-        assert_eq!(ctx.mr_file, paths.mr_file);
         assert_eq!(ctx.memory_file, paths.memory_file);
         assert_eq!(ctx.default_branch, "main");
     }
@@ -1216,7 +1203,6 @@ mod tests {
             files_dir: dir.path().to_path_buf(),
             plan: Some(dir.path().join("plan.md")),
             review_file: dir.path().join("review.json"),
-            mr_file: dir.path().join("mr.json"),
             memory_file: dir.path().join("memory.md"),
         };
 
@@ -1233,7 +1219,6 @@ mod tests {
             files_dir: dir.path().to_path_buf(),
             plan: Some(dir.path().join("plan.md")),
             review_file: dir.path().join("review.json"),
-            mr_file: dir.path().join("mr.json"),
             memory_file: dir.path().join("memory.md"),
         };
         std::fs::write(paths.plan.as_ref().unwrap(), "# Plan").unwrap();
@@ -1246,24 +1231,20 @@ mod tests {
     }
 
     #[test]
-    fn broken_review_and_mr_files_read_as_their_errors() {
+    fn a_broken_review_file_reads_as_its_error() {
         let dir = tempfile::tempdir().unwrap();
         let paths = StagePaths {
             files_dir: dir.path().to_path_buf(),
             plan: None,
             review_file: dir.path().join("review.json"),
-            mr_file: dir.path().join("mr.json"),
             memory_file: dir.path().join("memory.md"),
         };
         std::fs::write(&paths.review_file, "[{").unwrap();
-        std::fs::write(&paths.mr_file, "{}").unwrap();
 
         let files = read_task_files(&paths, Path::new("/wt"));
 
         assert!(matches!(&files.findings, Some(Err(error)) if error.contains("review.json")));
-        assert!(matches!(&files.mr_draft, Some(Err(error)) if error.contains("mr.json")));
         assert_eq!(files.findings(), None);
-        assert_eq!(files.mr_draft(), None);
     }
 
     #[test]
@@ -1271,7 +1252,6 @@ mod tests {
         let facts = task_facts(&task(Some("Plan")), &files_with_all(), false, false);
 
         assert!(facts.has_plan);
-        assert!(facts.has_mr_draft);
         assert!(facts.has_review);
         assert_eq!(
             task_facts(&task(None), &TaskFiles::default(), false, false),
