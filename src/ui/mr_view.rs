@@ -124,6 +124,39 @@ pub fn merge_steps(mr: &MergeRequest) -> Vec<MergeStep> {
     vec![MergeStep::Merge]
 }
 
+struct MergeFailure {
+    marked_ready: bool,
+    error: anyhow::Error,
+}
+
+fn run_merge_steps(
+    provider: &dyn Provider,
+    number: u64,
+    steps: &[MergeStep],
+) -> Result<(), MergeFailure> {
+    let mut marked_ready = false;
+    for step in steps {
+        let done = match step {
+            MergeStep::MarkReady => provider.mark_ready(number),
+            MergeStep::Merge => provider.merge(number),
+        };
+        done.map_err(|error| MergeFailure {
+            marked_ready,
+            error,
+        })?;
+        marked_ready |= *step == MergeStep::MarkReady;
+    }
+    Ok(())
+}
+
+fn merge_error(number: u64, failure: &MergeFailure) -> String {
+    let error = &failure.error;
+    if failure.marked_ready {
+        return format!("#{number} was marked ready, but the merge failed: {error:#}");
+    }
+    format!("Could not merge #{number}: {error:#}")
+}
+
 fn pane_side(side: DiffSide) -> PaneSide {
     match side {
         DiffSide::Old => PaneSide::Original,
@@ -600,14 +633,11 @@ impl MergeRequestsView {
         cx.notify();
         let repo = self.repo_path.clone();
         let merge = cx.background_spawn(async move {
-            let provider = provider::for_repo(&repo)?;
-            for step in steps {
-                match step {
-                    MergeStep::MarkReady => provider.mark_ready(number)?,
-                    MergeStep::Merge => provider.merge(number)?,
-                }
-            }
-            anyhow::Ok(())
+            let provider = provider::for_repo(&repo).map_err(|error| MergeFailure {
+                marked_ready: false,
+                error,
+            })?;
+            run_merge_steps(provider.as_ref(), number, &steps)
         });
         self.merge_task = cx.spawn_in(window, async move |this, cx| {
             let result = merge.await;
@@ -621,12 +651,10 @@ impl MergeRequestsView {
                         );
                         this.refresh(window, cx);
                     }
-                    Err(err) => show_error(
-                        &mut this.error,
-                        format!("Could not merge #{number}: {err:#}"),
-                        window,
-                        cx,
-                    ),
+                    Err(failure) => {
+                        show_error(&mut this.error, merge_error(number, &failure), window, cx);
+                        this.refresh(window, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1228,5 +1256,22 @@ mod tests {
             [MergeStep::MarkReady, MergeStep::Merge]
         );
         assert_eq!(merge_steps(&merge_request()), [MergeStep::Merge]);
+    }
+
+    #[test]
+    fn a_merge_that_fails_after_marking_ready_says_so() {
+        let failure = |marked_ready| MergeFailure {
+            marked_ready,
+            error: anyhow::anyhow!("not mergeable"),
+        };
+
+        assert_eq!(
+            merge_error(7, &failure(true)),
+            "#7 was marked ready, but the merge failed: not mergeable"
+        );
+        assert_eq!(
+            merge_error(7, &failure(false)),
+            "Could not merge #7: not mergeable"
+        );
     }
 }
