@@ -14,8 +14,8 @@ use crate::inbox::{self, InboxItem};
 use crate::model::{Task, TaskId, TaskKind, WorkspaceId};
 use crate::provider::{self, BoardMove};
 use crate::stages::checks::{
-    CheckPlan, CheckResult, docker_running, plan_checks, repo_config_or_default, run_checks,
-    start_docker,
+    CheckPlan, CheckResult, ChecksStatus, docker_running, plan_checks, repo_config_or_default,
+    run_checks, start_docker,
 };
 use crate::stages::drafts::{self, MrDraft};
 use crate::stages::findings::{self, Finding, Triage};
@@ -24,7 +24,6 @@ use crate::stages::workflow::{StageConfig, artifact_path};
 use crate::stages::{IssueRef, MemoryStep, StageKind, StageMove, active_stage, stage_kind};
 use crate::ui::agent_view::ReviewNotes;
 use crate::ui::notify_error;
-use crate::ui::stage_panel::ChecksStatus;
 use crate::ui::state;
 use crate::{paths, store, worktree};
 

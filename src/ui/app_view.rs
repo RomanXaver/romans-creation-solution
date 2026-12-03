@@ -31,7 +31,7 @@ use crate::env::task_env;
 use crate::model::{
     AppState, Selection, Task, TaskId, View, WindowGeometry, WorkspaceId, unix_now,
 };
-use crate::stages::checks::CheckRuns;
+use crate::stages::checks::{CheckRuns, ChecksStatus};
 use crate::stages::flow::TaskFiles;
 use crate::stages::workflow::{Workflow, default_workflow, load_workflow};
 use crate::stages::{active_stage, diagram};
@@ -45,7 +45,7 @@ use crate::ui::inbox_view::{InboxEvent, InboxView};
 use crate::ui::mr_view::{MergeRequestsView, MrEvent};
 use crate::ui::panes::{self, Pane, PaneSizes};
 use crate::ui::settings_view::{SettingsEvent, SettingsView};
-use crate::ui::stage_panel::{ChecksStatus, StageEvent, StagePanel};
+use crate::ui::stage_panel::{StageEvent, StagePanel};
 use crate::ui::status_bar::UpdateStatus;
 use crate::ui::workflow_view::WorkflowView;
 use crate::ui::{notify_error, sidebar, state, status_bar, task_view};

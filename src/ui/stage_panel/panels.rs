@@ -8,8 +8,8 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
-use super::{Asking, ChecksStatus, StageEvent, StagePanel};
-use crate::stages::checks::CheckResult;
+use super::{Asking, StageEvent, StagePanel};
+use crate::stages::checks::{CheckResult, ChecksStatus};
 use crate::stages::findings::{Finding, Severity, Triage};
 use crate::stages::flow;
 use crate::stages::workflow::StageConfig;

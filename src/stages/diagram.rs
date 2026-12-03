@@ -88,6 +88,7 @@ pub fn gate_label(gate: Gate) -> &'static str {
         Gate::Approve => "Approved?",
         Gate::ChecksGreen => "Checks green?",
         Gate::FindingsTriaged => "Findings triaged?",
+        Gate::PlanWritten | Gate::MrOpened => todo!(),
     }
 }
 

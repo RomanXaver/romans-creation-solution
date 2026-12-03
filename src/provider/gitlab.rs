@@ -555,6 +555,10 @@ pub fn merge_when_ready_args(number: u64) -> Vec<String> {
     ])
 }
 
+pub fn squash_merge_args(_number: u64) -> Vec<String> {
+    todo!()
+}
+
 pub fn general_note(verdict: ReviewVerdict, body: &str) -> String {
     let body = body.trim();
     if verdict != ReviewVerdict::RequestChanges {
@@ -948,6 +952,10 @@ impl Provider for GitLab {
 
     fn merge_when_ready(&self, number: u64) -> Result<()> {
         self.glab(&merge_when_ready_args(number)).map(drop)
+    }
+
+    fn merge(&self, _number: u64) -> Result<()> {
+        todo!()
     }
 }
 
@@ -1726,6 +1734,21 @@ mod tests {
                 "merge",
                 "7",
                 "--auto-merge",
+                "--remove-source-branch",
+                "--yes"
+            ]
+        );
+    }
+
+    #[test]
+    fn squash_merge_args_squash_and_delete_the_branch() {
+        assert_eq!(
+            squash_merge_args(7),
+            [
+                "mr",
+                "merge",
+                "7",
+                "--squash",
                 "--remove-source-branch",
                 "--yes"
             ]

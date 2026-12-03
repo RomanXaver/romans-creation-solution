@@ -34,6 +34,12 @@ const CONVERSATION_HEIGHT: f32 = 300.;
 const DETAIL_TOP_SHARE: f32 = 0.5;
 const REPLY_PLACEHOLDER: &str = "Reply (Markdown, Cmd+Enter to post)";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStep {
+    MarkReady,
+    Merge,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MrEvent {
     AddressComments {
@@ -103,6 +109,14 @@ fn mr_summary(mr: &MergeRequest) -> String {
 
 fn can_resolve_conflicts(mr: &MergeRequest) -> bool {
     mr.has_conflicts && !mr.from_fork
+}
+
+pub fn merge_blocked(_mr: &MergeRequest) -> bool {
+    todo!()
+}
+
+pub fn merge_steps(_mr: &MergeRequest) -> Vec<MergeStep> {
+    todo!()
 }
 
 fn pane_side(side: DiffSide) -> PaneSide {
@@ -1117,5 +1131,35 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn merge_is_blocked_by_conflicts_or_a_failed_pipeline() {
+        let conflicted = MergeRequest {
+            has_conflicts: true,
+            ..merge_request()
+        };
+        let failed = MergeRequest {
+            pipeline: Pipeline::Failed,
+            ..merge_request()
+        };
+
+        assert!(!merge_blocked(&merge_request()));
+        assert!(merge_blocked(&conflicted));
+        assert!(merge_blocked(&failed));
+    }
+
+    #[test]
+    fn a_draft_is_marked_ready_before_merging() {
+        let draft = MergeRequest {
+            draft: true,
+            ..merge_request()
+        };
+
+        assert_eq!(
+            merge_steps(&draft),
+            [MergeStep::MarkReady, MergeStep::Merge]
+        );
+        assert_eq!(merge_steps(&merge_request()), [MergeStep::Merge]);
     }
 }

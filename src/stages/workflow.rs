@@ -12,6 +12,8 @@ pub enum Gate {
     Approve,
     ChecksGreen,
     FindingsTriaged,
+    PlanWritten,
+    MrOpened,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

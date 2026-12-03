@@ -26,6 +26,14 @@ pub struct CheckResult {
     pub output: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChecksStatus {
+    #[default]
+    Idle,
+    Running,
+    DockerDown,
+}
+
 const RUFF_CHECKS: [&str; 2] = [
     "uv run --quiet ruff check .",
     "uv run --quiet ruff format --check .",
@@ -320,6 +328,10 @@ pub fn start_docker() -> Result<()> {
         bail!("open -a Docker failed with {status}");
     }
     Ok(())
+}
+
+pub fn check_failures_prompt(_checks: &[CheckResult]) -> String {
+    todo!()
 }
 
 #[cfg(test)]

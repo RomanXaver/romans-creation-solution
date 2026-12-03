@@ -700,6 +700,10 @@ pub fn merge_pull_request_args(number: u64) -> Vec<String> {
     ])
 }
 
+pub fn squash_merge_args(_number: u64) -> Vec<String> {
+    todo!()
+}
+
 pub fn pr_checks_args(number: u64) -> Vec<String> {
     owned(&["pr", "checks", &number.to_string(), "--json", "bucket"])
 }
@@ -1055,6 +1059,10 @@ impl Provider for GitHub {
             }
             Checks::None | Checks::Passed => self.gh(&merge_pull_request_args(number)).map(drop),
         }
+    }
+
+    fn merge(&self, _number: u64) -> Result<()> {
+        todo!()
     }
 }
 
@@ -1787,5 +1795,13 @@ mod tests {
         let result = Ok(r#"[{"bucket":"pass"},{"bucket":"fail"}]"#.to_string());
 
         assert_eq!(checks_from(result).unwrap(), Checks::Failed);
+    }
+
+    #[test]
+    fn squash_merge_args_squash_and_delete_the_branch() {
+        assert_eq!(
+            squash_merge_args(7),
+            ["pr", "merge", "7", "--squash", "--delete-branch"]
+        );
     }
 }

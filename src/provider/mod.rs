@@ -220,6 +220,7 @@ pub trait Provider: Send + Sync {
         body: &str,
     ) -> Result<CreatedMergeRequest>;
     fn merge_when_ready(&self, number: u64) -> Result<()>;
+    fn merge(&self, number: u64) -> Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

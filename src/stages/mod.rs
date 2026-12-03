@@ -48,6 +48,7 @@ pub struct StageState {
     pub review_drafts: Vec<DraftComment>,
     pub review_posted: bool,
     pub review_summary: String,
+    pub check_retries: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +80,7 @@ pub struct PromptContext {
 }
 
 pub const REVIEW_FILE_ENV: &str = "RCS_REVIEW_FILE";
+pub const MAX_CHECK_RETRIES: u32 = 3;
 const REVIEW_SKILL: &str = "code-review";
 const MR_SKILL: &str = "create-mr-pr";
 const TDD_SKILL: &str = "tdd";
@@ -131,6 +133,7 @@ pub fn gate_open(stage: &StageConfig, state: &StageState, findings: Option<&[Fin
                 .iter()
                 .all(|finding| state.triage.contains_key(&finding.id))
         }),
+        Gate::PlanWritten | Gate::MrOpened => todo!(),
     }
 }
 
@@ -531,5 +534,40 @@ mod tests {
         let prompt = first_prompt(&stage("MR"), &context(None));
 
         assert!(!prompt.contains("Closes"));
+    }
+
+    #[test]
+    fn plan_prompt_does_not_wait_for_approval() {
+        let prompt = first_prompt(&stage("Plan"), &context(Some(issue())));
+
+        assert!(prompt.contains("Do not wait for plan approval"), "{prompt}");
+        assert!(prompt.contains("Do not start implementing"), "{prompt}");
+        assert!(
+            prompt.contains("/a/plans/rcs/12-fast-search.md"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn review_prompt_asks_to_fix_every_finding() {
+        let prompt = first_prompt(&stage("Review"), &context(Some(issue())));
+
+        assert!(prompt.contains("Fix every finding yourself"), "{prompt}");
+        assert!(prompt.contains("could not fix"), "{prompt}");
+        assert!(prompt.contains("/t/review.json"), "{prompt}");
+    }
+
+    #[test]
+    fn mr_prompt_asks_to_push_and_open_a_draft_mr() {
+        let prompt = first_prompt(&stage("MR"), &context(Some(issue())));
+
+        assert!(prompt.contains("push"), "{prompt}");
+        assert!(prompt.contains("open a draft MR"), "{prompt}");
+        assert!(prompt.contains("`Closes #12`"), "{prompt}");
+        assert!(
+            prompt.contains("Never mark it ready or merge it"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Do not commit or push"), "{prompt}");
     }
 }

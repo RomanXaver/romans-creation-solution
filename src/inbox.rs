@@ -9,6 +9,7 @@ pub enum InboxKind {
     FindingsToTriage,
     MrReadyToOpen,
     ReviewFinished,
+    ChecksFailed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +92,7 @@ mod tests {
 
     use super::*;
     use crate::model::Workspace;
+    use crate::stages::checks::CheckResult;
     use crate::stages::workflow::default_workflow;
 
     fn task(title: &str, kind: TaskKind, stage: Option<&str>) -> Task {
@@ -402,5 +404,21 @@ mod tests {
         .collect();
 
         assert_eq!(tasks, [waiting_id]);
+    }
+
+    #[test]
+    fn a_task_whose_checks_are_used_up_is_in_the_inbox() {
+        let mut task = feature(Some("TDD"));
+        task.stage_state.checks = Some(vec![CheckResult {
+            command: "cargo test".to_string(),
+            passed: false,
+            output: String::new(),
+        }]);
+        task.stage_state.check_retries = 3;
+
+        assert_eq!(
+            kinds(&state_with(vec![task]), TaskFacts::default()),
+            [InboxKind::ChecksFailed]
+        );
     }
 }

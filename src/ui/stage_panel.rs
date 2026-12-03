@@ -16,6 +16,7 @@ use gpui_kit::{
 use crate::agents::thread::{ThreadId, ThreadStatus};
 use crate::model::{Task, TaskKind};
 use crate::provider::ReviewVerdict;
+use crate::stages::checks::ChecksStatus;
 use crate::stages::drafts::MrDraft;
 use crate::stages::findings::Finding;
 use crate::stages::flow::{self, StageMark, StagePaths, TaskFiles};
@@ -46,14 +47,6 @@ pub enum StageEvent {
     DropDraft(usize),
     AskDraft(usize, String),
     SubmitReview(ReviewVerdict, String),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ChecksStatus {
-    #[default]
-    Idle,
-    Running,
-    DockerDown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

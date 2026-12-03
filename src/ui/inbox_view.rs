@@ -112,6 +112,7 @@ pub fn kind_label(kind: InboxKind) -> &'static str {
         InboxKind::FindingsToTriage => "Findings to triage",
         InboxKind::MrReadyToOpen => "MR ready to open",
         InboxKind::ReviewFinished => "Review finished",
+        InboxKind::ChecksFailed => "Checks failed",
     }
 }
 
