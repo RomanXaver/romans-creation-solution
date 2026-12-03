@@ -11,7 +11,7 @@ use crate::provider::{
     Board, BoardMove, CLOSED_COLUMN, Comment, CreatedMergeRequest, DiffSide, DraftComment, Issue,
     IssueDetail, Label, MergeRequest, MrState, NO_STATUS_COLUMN, OPEN_COLUMN, Pipeline, Provider,
     ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago,
-    matching_column, normalize_color, origin, owned, parse_created_merge_request,
+    matching_column, normalize_color, origin, owned, parse_any_listed, parse_created_merge_request,
     parse_created_number, parse_remote,
 };
 
@@ -690,6 +690,12 @@ pub fn create_pull_request_args(
     ])
 }
 
+pub fn pull_requests_for_branch_args(source: &str) -> Vec<String> {
+    owned(&[
+        "pr", "list", "--head", source, "--state", "open", "--json", "number",
+    ])
+}
+
 pub fn merge_pull_request_args(number: u64) -> Vec<String> {
     owned(&[
         "pr",
@@ -1044,6 +1050,10 @@ impl Provider for GitHub {
         parse_created_merge_request(
             &self.gh(&create_pull_request_args(source, target, title, body))?,
         )
+    }
+
+    fn has_merge_request(&self, source: &str) -> Result<bool> {
+        parse_any_listed(&self.gh(&pull_requests_for_branch_args(source))?)
     }
 
     fn merge_when_ready(&self, number: u64) -> Result<()> {
@@ -1715,6 +1725,16 @@ mod tests {
                 .map(|comment| comment.author.as_str())
                 .collect::<Vec<_>>(),
             ["bob", "alice", "carol"]
+        );
+    }
+
+    #[test]
+    fn pull_requests_for_branch_args_list_open_numbers_of_the_head() {
+        assert_eq!(
+            pull_requests_for_branch_args("rcs/x"),
+            [
+                "pr", "list", "--head", "rcs/x", "--state", "open", "--json", "number"
+            ]
         );
     }
 

@@ -65,10 +65,22 @@ pub fn create_skill(agents_dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn delete_skill(skill_md: &Path) -> Result<()> {
+pub fn delete_skill(agents_dir: &Path, skill_md: &Path) -> Result<()> {
     let folder = skill_md
         .parent()
-        .with_context(|| format!("{} has no skill folder", skill_md.display()))?;
+        .filter(|folder| {
+            folder.file_name().is_some()
+                && skill_md.is_file()
+                && skill_md.file_name().is_some_and(|name| name == SKILL_FILE)
+                && folder.parent() == Some(&agents_dir.join(SKILLS))
+        })
+        .with_context(|| {
+            format!(
+                "{} is not a skill in {}",
+                skill_md.display(),
+                agents_dir.display()
+            )
+        })?;
     std::fs::remove_dir_all(folder).with_context(|| format!("delete {}", folder.display()))
 }
 
@@ -205,6 +217,40 @@ mod tests {
     }
 
     #[test]
+    fn lowercase_digit_and_inner_dash_names_are_accepted() {
+        for name in ["a--b", "x1", "a", "0"] {
+            assert!(is_skill_name(name), "{name:?} was refused");
+        }
+    }
+
+    #[test]
+    fn only_a_skill_md_directly_in_the_skills_folder_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        create_skill(dir.path(), "plan", "---\nname: plan\n---\n");
+        let nested = dir.path().join("skills/plan/sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("SKILL.md"), "x").unwrap();
+        std::fs::write(dir.path().join("skills/plan/notes.md"), "x").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("SKILL.md"), "x").unwrap();
+        std::fs::write(dir.path().join("SKILL.md"), "x").unwrap();
+
+        for path in [
+            nested.join("SKILL.md"),
+            dir.path().join("skills/plan/notes.md"),
+            dir.path().join("skills/SKILL.md"),
+            dir.path().join("SKILL.md"),
+            elsewhere.path().join("SKILL.md"),
+            dir.path().join("skills/../SKILL.md"),
+        ] {
+            assert!(delete_skill(dir.path(), &path).is_err(), "{path:?}");
+        }
+        assert!(dir.path().join("skills/plan/SKILL.md").exists());
+        assert!(nested.join("SKILL.md").exists());
+        assert!(elsewhere.path().join("SKILL.md").exists());
+    }
+
+    #[test]
     fn a_skill_name_with_spaces_slashes_or_capitals_is_refused() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -238,7 +284,7 @@ mod tests {
         std::fs::write(dir.path().join("skills/plan/notes.md"), "notes\n").unwrap();
         create_skill(dir.path(), "tdd", "---\nname: tdd\n---\n");
 
-        delete_skill(&path).unwrap();
+        delete_skill(dir.path(), &path).unwrap();
 
         assert!(!dir.path().join("skills/plan").exists());
         let names: Vec<String> = list_skills(dir.path())

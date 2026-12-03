@@ -28,7 +28,7 @@ pub fn sync(agents_dir: &Path) -> Result<SyncReport> {
     let committed = commit_memory(&repo)?;
     let pushed = repo.count("@{u}..HEAD")? > 0;
     if pushed {
-        repo.git(&["push", "-q"])?;
+        repo.network(&["push", "-q"])?;
     }
     Ok(SyncReport {
         pulled,
@@ -37,13 +37,8 @@ pub fn sync(agents_dir: &Path) -> Result<SyncReport> {
     })
 }
 
-pub fn pull(agents_dir: &Path) -> Result<usize> {
-    let _lock = lock();
-    pull_upstream(&Repo::new(agents_dir.to_path_buf()))
-}
-
 pub(super) fn pull_upstream(repo: &Repo) -> Result<usize> {
-    repo.git(&["fetch", "-q"])?;
+    repo.network(&["fetch", "-q"])?;
     let pulled = repo.count("HEAD..@{u}")?;
     if pulled > 0 {
         remove_untracked_matching_upstream(repo)?;
@@ -266,7 +261,7 @@ mod tests {
         r.write("skills/new/SKILL.md", "new skill\n");
         r.push_commit("skills/new/SKILL.md", "new skill\n");
 
-        let pulled = pull(&r.clone).unwrap();
+        let pulled = pull_upstream(&Repo::new(r.clone.clone())).unwrap();
 
         assert_eq!(pulled, 1);
         assert_eq!(
@@ -282,7 +277,7 @@ mod tests {
         r.write("skills/new/SKILL.md", "mine\n");
         r.push_commit("skills/new/SKILL.md", "theirs\n");
 
-        pull(&r.clone).unwrap_err();
+        pull_upstream(&Repo::new(r.clone.clone())).unwrap_err();
 
         assert_eq!(
             std::fs::read_to_string(r.clone.join("skills/new/SKILL.md")).unwrap(),
