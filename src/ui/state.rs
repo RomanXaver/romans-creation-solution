@@ -578,6 +578,30 @@ mod tests {
     }
 
     #[test]
+    fn task_for_issue_finds_the_feature_task_of_the_issue_and_skips_archived_ones() {
+        let mut state = AppState::default();
+        let ws = add_workspace(&mut state, PathBuf::from("/a"), "a".to_string());
+        let mut archived = feature_task("old");
+        archived.issue = Some(7);
+        archived.archived = true;
+        state.workspaces[0].tasks.push(archived);
+        let mut review = new_review_task(3, "Fix cart", PathBuf::from("/wt/a/review-3"));
+        review.issue = Some(7);
+        add_task(&mut state, ws, review);
+        let mut open = feature_task("new");
+        open.issue = Some(7);
+        let open_id = open.id;
+        add_task(&mut state, ws, open);
+
+        assert_eq!(
+            task_for_issue(&state, ws, 7),
+            Some(open_id),
+            "the open feature task of issue 7"
+        );
+        assert_eq!(task_for_issue(&state, ws, 8), None, "no task for issue 8");
+    }
+
+    #[test]
     fn a_new_review_task_names_the_mr_and_has_no_branch() {
         let task = new_review_task(7, "Fix cart", PathBuf::from("/wt/a/review-7"));
 

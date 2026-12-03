@@ -705,6 +705,185 @@ mod tests {
         }
     }
 
+    fn board_columns() -> Vec<String> {
+        labels(&["Open", "Todo", "In Progress", "Review", "Closed"])
+    }
+
+    #[test]
+    fn a_drop_on_the_same_column_does_nothing() {
+        let columns = board_columns();
+
+        for has_task in [false, true] {
+            assert_eq!(
+                drop_action(&columns, "Todo", "Todo", has_task),
+                DropAction::Stay,
+                "has_task {has_task}"
+            );
+            assert_eq!(
+                drop_action(&columns, "In Progress", "In Progress", has_task),
+                DropAction::Stay,
+                "has_task {has_task}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drop_on_another_column_is_a_plain_move() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "Open", "Todo", false),
+            DropAction::Move,
+            "left of in progress without a task"
+        );
+        assert_eq!(
+            drop_action(&columns, "In Progress", "Review", true),
+            DropAction::Move,
+            "right of in progress with a task"
+        );
+        assert_eq!(
+            drop_action(&columns, "Todo", "Closed", false),
+            DropAction::Move,
+            "right of in progress without a task"
+        );
+    }
+
+    #[test]
+    fn a_drop_left_of_in_progress_with_a_task_cleans_up() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "In Progress", "Todo", true),
+            DropAction::CleanUp,
+            "Todo is left of In Progress"
+        );
+        assert_eq!(
+            drop_action(&columns, "Review", "Open", true),
+            DropAction::CleanUp,
+            "Open is left of In Progress"
+        );
+    }
+
+    #[test]
+    fn a_drop_left_of_in_progress_without_a_task_only_moves() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "Review", "Todo", false),
+            DropAction::Move,
+            "no task to clean up"
+        );
+    }
+
+    #[test]
+    fn a_drop_on_in_progress_without_a_task_starts_it() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "Todo", "In Progress", false),
+            DropAction::Start,
+            "no task yet"
+        );
+    }
+
+    #[test]
+    fn a_drop_on_in_progress_with_a_task_only_moves() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "Review", "In Progress", true),
+            DropAction::Move,
+            "task already exists"
+        );
+    }
+
+    #[test]
+    fn a_board_without_in_progress_never_starts_or_cleans_up() {
+        let columns = labels(&["Open", "Blocked", "Closed"]);
+
+        for has_task in [false, true] {
+            for (from, to) in [("Blocked", "Open"), ("Open", "Blocked"), ("Open", "Closed")] {
+                assert_eq!(
+                    drop_action(&columns, from, to, has_task),
+                    DropAction::Move,
+                    "{from} -> {to}, has_task {has_task}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moving_to_a_list_column_sets_it() {
+        assert_eq!(
+            column_change(false, "Todo"),
+            ColumnChange {
+                reopen: false,
+                close: false,
+                set: Some("Todo".to_string()),
+            },
+            "open issue to a list column"
+        );
+    }
+
+    #[test]
+    fn moving_to_closed_closes_and_clears() {
+        assert_eq!(
+            column_change(false, CLOSED_COLUMN),
+            ColumnChange {
+                reopen: false,
+                close: true,
+                set: None,
+            },
+            "open issue to Closed"
+        );
+        assert_eq!(
+            column_change(true, CLOSED_COLUMN),
+            ColumnChange {
+                reopen: false,
+                close: false,
+                set: None,
+            },
+            "already closed issue to Closed"
+        );
+    }
+
+    #[test]
+    fn moving_a_closed_issue_to_a_list_reopens_and_sets_it() {
+        assert_eq!(
+            column_change(true, "Todo"),
+            ColumnChange {
+                reopen: true,
+                close: false,
+                set: Some("Todo".to_string()),
+            },
+            "closed issue to a list column"
+        );
+    }
+
+    #[test]
+    fn moving_to_open_or_no_status_reopens_and_clears() {
+        for to in [OPEN_COLUMN, NO_STATUS_COLUMN] {
+            assert_eq!(
+                column_change(true, to),
+                ColumnChange {
+                    reopen: true,
+                    close: false,
+                    set: None,
+                },
+                "closed issue to {to}"
+            );
+            assert_eq!(
+                column_change(false, to),
+                ColumnChange {
+                    reopen: false,
+                    close: false,
+                    set: None,
+                },
+                "open issue to {to}"
+            );
+        }
+    }
+
     #[test]
     fn github_com_over_https_and_ssh_is_github() {
         assert_eq!(

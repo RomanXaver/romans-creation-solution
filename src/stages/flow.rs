@@ -1338,6 +1338,36 @@ mod tests {
     }
 
     #[test]
+    fn delete_task_files_removes_the_plan_the_review_file_and_the_task_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let plans = dir.path().join("plans/shop");
+        let reviews = dir.path().join("reviews/shop");
+        let files_dir = dir.path().join("tasks/task-1");
+        for folder in [&plans, &reviews, &files_dir.join("logs")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let paths = StagePaths {
+            files_dir: files_dir.clone(),
+            plan: Some(plans.join("12.md")),
+            review_file: reviews.join("12.json"),
+            memory_file: files_dir.join("memory.md"),
+        };
+        std::fs::write(paths.plan.as_ref().unwrap(), "# Plan").unwrap();
+        std::fs::write(&paths.review_file, "[]").unwrap();
+        std::fs::write(&paths.memory_file, "notes").unwrap();
+        std::fs::write(files_dir.join("logs/run.log"), "log").unwrap();
+        std::fs::write(plans.join("13.md"), "# Other plan").unwrap();
+
+        delete_task_files(&paths).unwrap();
+
+        assert!(!paths.plan.as_ref().unwrap().exists(), "plan file is gone");
+        assert!(!paths.review_file.exists(), "review file is gone");
+        assert!(!files_dir.exists(), "task folder is gone");
+        assert!(plans.join("13.md").exists(), "other plans stay");
+        delete_task_files(&paths).expect("missing files are fine");
+    }
+
+    #[test]
     fn missing_stage_files_read_as_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let paths = StagePaths {

@@ -572,6 +572,53 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_work_counts_changed_files_unpushed_commits_and_commits_not_on_default() {
+        let f = fixture();
+        let path = f.root.join("shop/feat-1-cart");
+        create_feature_worktree(&f.repo, "feat/1-cart", &path).unwrap();
+        assert_eq!(
+            unsaved_work(&f.repo, &path).unwrap(),
+            UnsavedWork::default(),
+            "a fresh worktree has nothing unsaved"
+        );
+        commit(&path, "pushed.txt");
+        run(&path, &["push", "-q", "origin", "feat/1-cart"]);
+        commit(&path, "unpushed-1.txt");
+        commit(&path, "unpushed-2.txt");
+        std::fs::write(path.join("a.txt"), "changed").unwrap();
+        std::fs::write(path.join("new.txt"), "untracked").unwrap();
+
+        let unsaved = unsaved_work(&f.repo, &path).unwrap();
+
+        assert_eq!(
+            unsaved,
+            UnsavedWork {
+                uncommitted: 2,
+                unpushed: 2,
+                not_on_default: 3,
+            },
+            "one changed and one untracked file, two commits not on origin, three not on origin/main"
+        );
+    }
+
+    #[test]
+    fn delete_remote_branch_removes_the_branch_on_origin_and_ignores_a_missing_one() {
+        let f = fixture();
+        f.remote.push_ref("refs/heads/feat/7-fix", "b.txt");
+        run(&f.repo, &["fetch", "-q", "origin"]);
+
+        delete_remote_branch(&f.repo, "feat/7-fix").unwrap();
+
+        assert_eq!(
+            run(&f.origin, &["branch", "--list", "feat/7-fix"]),
+            "",
+            "the branch is gone on origin"
+        );
+        delete_remote_branch(&f.repo, "feat/7-fix").unwrap();
+        delete_remote_branch(&f.repo, "feat/never-pushed").unwrap();
+    }
+
+    #[test]
     fn names_and_paths() {
         let f = fixture();
         let path = f.root.join("shop/wt");

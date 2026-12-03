@@ -1358,6 +1358,118 @@ mod tests {
         );
     }
 
+    fn fixture_target(option_id: Option<&str>) -> MoveTarget {
+        MoveTarget {
+            project_id: "PVT_project1".to_string(),
+            field_id: "PVTSSF_status1".to_string(),
+            option_id: option_id.map(str::to_string),
+            issue_id: "I_issue187".to_string(),
+            item_id: Some("PVTI_item187".to_string()),
+        }
+    }
+
+    #[test]
+    fn github_column_target_finds_the_status_option_by_name() {
+        let json = fixture("move_target.json");
+        let no_project = r#"{"data":{"repository":{"projectsV2":{"nodes":[]},
+            "issue":{"id":"I_1","state":"OPEN","projectItems":{"nodes":[]}}}}}"#;
+
+        assert_eq!(
+            parse_column_target(&json, Some("Done")).unwrap(),
+            Some(fixture_target(Some("opt_done"))),
+            "the option named Done"
+        );
+        assert_eq!(
+            parse_column_target(&json, Some("Todo")).unwrap(),
+            Some(fixture_target(Some("opt_todo"))),
+            "the option named Todo"
+        );
+        assert_eq!(
+            parse_column_target(&json, Some("done")).unwrap(),
+            None,
+            "the name must match exactly"
+        );
+        assert_eq!(
+            parse_column_target(&json, Some("Review")).unwrap(),
+            None,
+            "no option named Review"
+        );
+        assert_eq!(
+            parse_column_target(no_project, Some("Done")).unwrap(),
+            None,
+            "no linked project"
+        );
+    }
+
+    #[test]
+    fn github_no_status_gives_a_clearing_target() {
+        assert_eq!(
+            parse_column_target(&fixture("move_target.json"), None).unwrap(),
+            Some(fixture_target(None)),
+            "no option means clear the status"
+        );
+    }
+
+    #[test]
+    fn github_reads_whether_the_issue_is_closed() {
+        let with_state = |state: &str| {
+            format!(
+                r#"{{"data":{{"repository":{{"projectsV2":{{"nodes":[]}},
+                "issue":{{"id":"I_1","state":"{state}","projectItems":{{"nodes":[]}}}}}}}}}}"#
+            )
+        };
+
+        assert!(
+            parse_issue_closed(&with_state("CLOSED")).unwrap(),
+            "a CLOSED issue is closed"
+        );
+        assert!(
+            !parse_issue_closed(&with_state("OPEN")).unwrap(),
+            "an OPEN issue is not closed"
+        );
+        assert!(
+            !parse_issue_closed(&fixture("move_target.json")).unwrap(),
+            "the fixture issue is open"
+        );
+    }
+
+    #[test]
+    fn github_clear_status_args_clear_the_status_field() {
+        let mut clearing = target(Some("ITEM"));
+        clearing.option_id = None;
+
+        let args = clear_status_args(&clearing, "ITEM");
+
+        assert_eq!(args[..3], ["api", "graphql", "-f"], "a graphql call");
+        assert!(
+            args[3].starts_with("query=mutation")
+                && args[3].contains("clearProjectV2ItemFieldValue"),
+            "clears the field value: {}",
+            args[3]
+        );
+        for field in ["project=P", "item=ITEM", "field=F"] {
+            assert!(
+                args[4..].contains(&field.to_string()),
+                "passes {field}: {args:?}"
+            );
+        }
+        assert!(
+            !args[4..].iter().any(|arg| arg.starts_with("option=")),
+            "passes no option: {args:?}"
+        );
+    }
+
+    #[test]
+    fn github_close_and_reopen_issue_args() {
+        assert_eq!(close_issue_args(7), ["issue", "close", "7"]);
+        assert_eq!(reopen_issue_args(7), ["issue", "reopen", "7"]);
+    }
+
+    #[test]
+    fn close_merge_request_args_close_the_mr() {
+        assert_eq!(close_merge_request_args(7), ["pr", "close", "7"]);
+    }
+
     #[test]
     fn pull_requests_carry_pipeline_approvals_and_open_threads() {
         let prs = parse_pull_requests(&fixture("prs.json")).unwrap();

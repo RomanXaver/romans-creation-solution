@@ -259,3 +259,95 @@ fn cleanup_list(report: &CleanupReport, cx: &App) -> impl IntoElement {
             this.child(section("Kept", &report.kept))
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unsaved(uncommitted: usize, unpushed: usize, not_on_default: usize) -> UnsavedWork {
+        UnsavedWork {
+            uncommitted,
+            unpushed,
+            not_on_default,
+        }
+    }
+
+    fn added_lines(lines: &[String], base: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter(|line| !base.contains(line))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn clean_up_lines_warn_about_uncommitted_unpushed_and_not_on_default_work() {
+        let base = clean_up_lines(&Ok(UnsavedWork::default()), "trunk");
+
+        let lines = clean_up_lines(&Ok(unsaved(2, 3, 4)), "trunk");
+
+        let warnings = added_lines(&lines, &base);
+        assert_eq!(warnings.len(), 3, "one warning per kind: {lines:?}");
+        assert!(
+            warnings.iter().any(|line| line.contains('2')),
+            "the uncommitted count: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|line| line.contains('3')),
+            "the unpushed count: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.contains('4') && line.contains("trunk")),
+            "the not-on-default count with the default branch: {warnings:?}"
+        );
+        for (work, kind) in [
+            (unsaved(5, 0, 0), "uncommitted"),
+            (unsaved(0, 5, 0), "unpushed"),
+            (unsaved(0, 0, 5), "not on default"),
+        ] {
+            let warnings = added_lines(&clean_up_lines(&Ok(work), "trunk"), &base);
+            assert_eq!(warnings.len(), 1, "only the {kind} warning: {warnings:?}");
+            assert!(warnings[0].contains('5'), "the {kind} count: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn clean_up_lines_have_no_warning_without_unsaved_work() {
+        let lines = clean_up_lines(&Ok(UnsavedWork::default()), "trunk");
+
+        let text = lines.join("\n").to_lowercase();
+        for deleted in [
+            "worktree", "branch", "remote", "plan", "review", "session", "task",
+        ] {
+            assert!(text.contains(deleted), "says {deleted} goes: {lines:?}");
+        }
+        assert!(
+            text.contains("merge request") || text.contains("mr"),
+            "says the open MR goes: {lines:?}"
+        );
+        assert!(
+            !text.contains(|c: char| c.is_ascii_digit()),
+            "no counts without unsaved work: {lines:?}"
+        );
+        assert!(
+            !text.contains("trunk"),
+            "no default branch warning: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn clean_up_lines_say_when_unsaved_work_could_not_be_checked() {
+        let base = clean_up_lines(&Ok(UnsavedWork::default()), "trunk");
+
+        let lines = clean_up_lines(&Err("git failed".to_string()), "trunk");
+
+        let added = added_lines(&lines, &base);
+        assert_eq!(added.len(), 1, "one line instead of warnings: {lines:?}");
+        assert!(
+            added[0].contains("Could not check for unsaved work"),
+            "says the check failed: {added:?}"
+        );
+    }
+}

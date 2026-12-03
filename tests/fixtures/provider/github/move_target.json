@@ -27,6 +27,7 @@
       },
       "issue": {
         "id": "I_issue187",
+        "state": "OPEN",
         "projectItems": {
           "nodes": [
             {

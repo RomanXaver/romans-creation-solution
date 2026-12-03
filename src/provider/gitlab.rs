@@ -1406,6 +1406,121 @@ mod tests {
         assert_eq!(move_issue_args(7, BoardMove::InProgress, &lists), None);
     }
 
+    fn three_lists() -> BoardLists {
+        parse_board_lists(
+            r#"[{"hide_backlog_list": false, "hide_closed_list": false,
+            "lists": [{"label": {"name": "todo"}, "position": 0, "list_type": "label"},
+                {"label": {"name": "in progress"}, "position": 1, "list_type": "label"},
+                {"label": {"name": "review"}, "position": 2, "list_type": "label"}]}]"#,
+        )
+        .unwrap()
+    }
+
+    fn put_fields(args: &[String]) -> Vec<String> {
+        assert_eq!(
+            args[..4],
+            ["api", "--method", "PUT", "projects/:id/issues/7"],
+            "one PUT on the issue: {args:?}"
+        );
+        let mut fields: Vec<String> = args[4..]
+            .chunks(2)
+            .map(|pair| {
+                assert_eq!(pair[0], "-f", "every field is passed with -f: {args:?}");
+                pair[1].clone()
+            })
+            .collect();
+        fields.sort();
+        fields
+    }
+
+    #[test]
+    fn gitlab_moving_to_a_list_adds_its_label_and_removes_the_other_lists() {
+        let change = ColumnChange {
+            reopen: false,
+            close: false,
+            set: Some("in progress".to_string()),
+        };
+
+        assert_eq!(
+            put_fields(&move_to_column_args(7, &change, &three_lists())),
+            ["add_labels=in progress", "remove_labels=todo,review"],
+            "add the target list, remove the others"
+        );
+    }
+
+    #[test]
+    fn gitlab_never_sends_an_empty_remove_labels() {
+        let single = parse_board_lists(
+            r#"[{"hide_backlog_list": false, "hide_closed_list": false,
+            "lists": [{"label": {"name": "Doing"}, "position": 0, "list_type": "label"}]}]"#,
+        )
+        .unwrap();
+        let set_doing = ColumnChange {
+            reopen: false,
+            close: false,
+            set: Some("Doing".to_string()),
+        };
+        let close = ColumnChange {
+            reopen: false,
+            close: true,
+            set: None,
+        };
+
+        assert_eq!(
+            put_fields(&move_to_column_args(7, &set_doing, &single)),
+            ["add_labels=Doing"],
+            "the only list is the target"
+        );
+        assert_eq!(
+            put_fields(&move_to_column_args(
+                7,
+                &close,
+                &parse_board_lists("[]").unwrap()
+            )),
+            ["state_event=close"],
+            "no board lists at all"
+        );
+    }
+
+    #[test]
+    fn gitlab_moving_to_closed_closes_and_removes_list_labels() {
+        let change = ColumnChange {
+            reopen: false,
+            close: true,
+            set: None,
+        };
+
+        assert_eq!(
+            put_fields(&move_to_column_args(7, &change, &three_lists())),
+            ["remove_labels=todo,in progress,review", "state_event=close"],
+            "close and drop every list label"
+        );
+    }
+
+    #[test]
+    fn gitlab_moving_out_of_closed_reopens_and_sets_the_list() {
+        let change = ColumnChange {
+            reopen: true,
+            close: false,
+            set: Some("review".to_string()),
+        };
+
+        assert_eq!(
+            put_fields(&move_to_column_args(7, &change, &three_lists())),
+            [
+                "add_labels=review",
+                "remove_labels=todo,in progress",
+                "state_event=reopen"
+            ],
+            "reopen and set the target list"
+        );
+    }
+
+    #[test]
+    fn close_merge_request_args_close_the_mr() {
+        assert_eq!(close_merge_request_args(7), ["mr", "close", "7"]);
+    }
+
     #[test]
     fn mark_ready_takes_the_merge_request_out_of_draft() {
         assert_eq!(mark_ready_args(7), ["mr", "update", "7", "--ready"]);
