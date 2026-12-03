@@ -6,11 +6,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    Board, BoardMove, CLOSED_COLUMN, Comment, CreatedMergeRequest, DiffSide, DraftComment, Issue,
-    IssueDetail, Label, MergeRequest, MrState, OPEN_COLUMN, Pipeline, Provider, ProviderKind,
-    RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago, matching_column,
-    normalize_color, origin, owned, parse_any_listed, parse_created_merge_request, parse_remote,
-    verdict_outcome,
+    Board, BoardMove, CLOSED_COLUMN, ColumnChange, Comment, CreatedMergeRequest, DiffSide,
+    DraftComment, Issue, IssueDetail, Label, MergeRequest, MrState, OPEN_COLUMN, Pipeline,
+    Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli,
+    column_change, days_ago, matching_column, normalize_color, origin, owned, parse_any_listed,
+    parse_created_merge_request, parse_remote, verdict_outcome,
 };
 
 const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft conflicts
@@ -484,29 +484,49 @@ pub fn create_issue_args(title: &str, body: &str) -> Vec<String> {
     ])
 }
 
-pub fn move_issue_args(id: u64, to: BoardMove, lists: &BoardLists) -> Option<Vec<String>> {
-    let target = matching_column(&lists.labels, to)?;
+fn update_issue_args(id: u64) -> Vec<String> {
+    owned(&["api", "--method", "PUT", &format!("{PROJECT}/issues/{id}")])
+}
+
+fn list_label_fields(target: Option<&str>, lists: &BoardLists) -> Vec<String> {
+    let mut fields = Vec::new();
+    if let Some(target) = target {
+        fields.extend(owned(&["-f", &format!("add_labels={target}")]));
+    }
     let others: Vec<&str> = lists
         .labels
         .iter()
         .map(String::as_str)
-        .filter(|label| *label != target)
+        .filter(|label| Some(*label) != target)
         .collect();
-    let mut args = owned(&[
-        "api",
-        "--method",
-        "PUT",
-        &format!("{PROJECT}/issues/{id}"),
-        "-f",
-        &format!("add_labels={target}"),
-    ]);
     if !others.is_empty() {
-        args.extend(owned(&[
+        fields.extend(owned(&[
             "-f",
             &format!("remove_labels={}", others.join(",")),
         ]));
     }
-    Some(args)
+    fields
+}
+
+pub fn move_to_column_args(id: u64, change: &ColumnChange, lists: &BoardLists) -> Vec<String> {
+    let mut args = update_issue_args(id);
+    if change.close {
+        args.extend(owned(&["-f", "state_event=close"]));
+    }
+    if change.reopen {
+        args.extend(owned(&["-f", "state_event=reopen"]));
+    }
+    args.extend(list_label_fields(change.set.as_deref(), lists));
+    args
+}
+
+pub fn close_merge_request_args(number: u64) -> Vec<String> {
+    owned(&["mr", "close", &number.to_string()])
+}
+
+pub fn parse_open_merge_request_number(stdout: &str) -> Result<Option<u64>> {
+    let listed: Vec<Value> = serde_json::from_str(stdout).context("read the merge request list")?;
+    Ok(listed.first().and_then(|entry| entry["iid"].as_u64()))
 }
 
 pub fn assign_args(id: u64, username: &str) -> Vec<String> {
@@ -782,6 +802,12 @@ impl GitLab {
         board_lists_or_default(self.get(&format!("{PROJECT}/boards")))
     }
 
+    fn move_on_board(&self, id: u64, closed: bool, to: &str, lists: &BoardLists) -> Result<()> {
+        let change = column_change(closed, to);
+        self.glab(&move_to_column_args(id, &change, lists))
+            .map(drop)
+    }
+
     fn graphql(&self, query: &str, extra: &[(&str, &str)]) -> Result<Vec<MergeRequest>> {
         let path = parse_remote(&origin(&self.repo)?).path;
         let mut args = owned(&[
@@ -848,14 +874,15 @@ impl Provider for GitLab {
     }
 
     fn move_issue(&self, id: u64, to: BoardMove) -> Result<()> {
-        let Some(args) = move_issue_args(id, to, &self.board_lists()?) else {
+        let lists = self.board_lists()?;
+        let Some(column) = matching_column(&lists.labels, to) else {
             log::info!(
                 "not moving issue #{id}: the board has no list for {}",
                 to.title()
             );
             return Ok(());
         };
-        self.glab(&args).map(drop)
+        self.move_on_board(id, false, column, &lists)
     }
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
@@ -968,6 +995,18 @@ impl Provider for GitLab {
 
     fn has_merge_request(&self, source: &str) -> Result<bool> {
         parse_any_listed(&self.glab(&merge_requests_for_branch_args(source))?)
+    }
+
+    fn move_to_column(&self, id: u64, from: &str, to: &str) -> Result<()> {
+        self.move_on_board(id, from == CLOSED_COLUMN, to, &self.board_lists()?)
+    }
+
+    fn close_merge_request(&self, number: u64) -> Result<()> {
+        self.glab(&close_merge_request_args(number)).map(drop)
+    }
+
+    fn open_merge_request_number(&self, source: &str) -> Result<Option<u64>> {
+        parse_open_merge_request_number(&self.glab(&merge_requests_for_branch_args(source))?)
     }
 
     fn merge_when_ready(&self, number: u64) -> Result<()> {
@@ -1318,10 +1357,15 @@ mod tests {
         );
     }
 
+    fn board_move_args(to: BoardMove, lists: &BoardLists) -> Option<Vec<String>> {
+        let column = matching_column(&lists.labels, to)?;
+        Some(move_to_column_args(7, &column_change(false, column), lists))
+    }
+
     #[test]
     fn moving_adds_the_target_list_label_and_removes_only_the_other_list_labels() {
         assert_eq!(
-            move_issue_args(7, BoardMove::ReadyToReview, &board_lists()).unwrap(),
+            board_move_args(BoardMove::ReadyToReview, &board_lists()).unwrap(),
             [
                 "api",
                 "--method",
@@ -1344,7 +1388,7 @@ mod tests {
         let lists = parse_board_lists(board).unwrap();
 
         assert_eq!(
-            move_issue_args(7, BoardMove::ReadyToReview, &lists).unwrap(),
+            board_move_args(BoardMove::ReadyToReview, &lists).unwrap(),
             [
                 "api",
                 "--method",
@@ -1365,7 +1409,7 @@ mod tests {
         let lists = parse_board_lists(board).unwrap();
 
         assert_eq!(
-            move_issue_args(7, BoardMove::InProgress, &lists).unwrap(),
+            board_move_args(BoardMove::InProgress, &lists).unwrap(),
             [
                 "api",
                 "--method",
@@ -1380,14 +1424,129 @@ mod tests {
     #[test]
     fn a_board_without_a_fitting_list_builds_no_move() {
         assert_eq!(
-            move_issue_args(7, BoardMove::InProgress, &parse_board_lists("[]").unwrap()),
+            board_move_args(BoardMove::InProgress, &parse_board_lists("[]").unwrap()),
             None
         );
         let review_only = r#"[{"hide_backlog_list": false, "hide_closed_list": false,
             "lists": [{"label": {"name": "review"}, "position": 0, "list_type": "label"}]}]"#;
         let lists = parse_board_lists(review_only).unwrap();
 
-        assert_eq!(move_issue_args(7, BoardMove::InProgress, &lists), None);
+        assert_eq!(board_move_args(BoardMove::InProgress, &lists), None);
+    }
+
+    fn three_lists() -> BoardLists {
+        parse_board_lists(
+            r#"[{"hide_backlog_list": false, "hide_closed_list": false,
+            "lists": [{"label": {"name": "todo"}, "position": 0, "list_type": "label"},
+                {"label": {"name": "in progress"}, "position": 1, "list_type": "label"},
+                {"label": {"name": "review"}, "position": 2, "list_type": "label"}]}]"#,
+        )
+        .unwrap()
+    }
+
+    fn put_fields(args: &[String]) -> Vec<String> {
+        assert_eq!(
+            args[..4],
+            ["api", "--method", "PUT", "projects/:id/issues/7"],
+            "one PUT on the issue: {args:?}"
+        );
+        let mut fields: Vec<String> = args[4..]
+            .chunks(2)
+            .map(|pair| {
+                assert_eq!(pair[0], "-f", "every field is passed with -f: {args:?}");
+                pair[1].clone()
+            })
+            .collect();
+        fields.sort();
+        fields
+    }
+
+    #[test]
+    fn gitlab_moving_to_a_list_adds_its_label_and_removes_the_other_lists() {
+        let change = ColumnChange {
+            reopen: false,
+            close: false,
+            set: Some("in progress".to_string()),
+        };
+
+        assert_eq!(
+            put_fields(&move_to_column_args(7, &change, &three_lists())),
+            ["add_labels=in progress", "remove_labels=todo,review"],
+            "add the target list, remove the others"
+        );
+    }
+
+    #[test]
+    fn gitlab_never_sends_an_empty_remove_labels() {
+        let single = parse_board_lists(
+            r#"[{"hide_backlog_list": false, "hide_closed_list": false,
+            "lists": [{"label": {"name": "Doing"}, "position": 0, "list_type": "label"}]}]"#,
+        )
+        .unwrap();
+        let set_doing = ColumnChange {
+            reopen: false,
+            close: false,
+            set: Some("Doing".to_string()),
+        };
+        let close = ColumnChange {
+            reopen: false,
+            close: true,
+            set: None,
+        };
+
+        assert_eq!(
+            put_fields(&move_to_column_args(7, &set_doing, &single)),
+            ["add_labels=Doing"],
+            "the only list is the target"
+        );
+        assert_eq!(
+            put_fields(&move_to_column_args(
+                7,
+                &close,
+                &parse_board_lists("[]").unwrap()
+            )),
+            ["state_event=close"],
+            "no board lists at all"
+        );
+    }
+
+    #[test]
+    fn gitlab_moving_to_closed_closes_and_removes_list_labels() {
+        let change = ColumnChange {
+            reopen: false,
+            close: true,
+            set: None,
+        };
+
+        assert_eq!(
+            put_fields(&move_to_column_args(7, &change, &three_lists())),
+            ["remove_labels=todo,in progress,review", "state_event=close"],
+            "close and drop every list label"
+        );
+    }
+
+    #[test]
+    fn gitlab_moving_out_of_closed_reopens_and_sets_the_list() {
+        let change = ColumnChange {
+            reopen: true,
+            close: false,
+            set: Some("review".to_string()),
+        };
+
+        assert_eq!(
+            put_fields(&move_to_column_args(7, &change, &three_lists())),
+            [
+                "add_labels=review",
+                "remove_labels=todo,in progress",
+                "state_event=reopen"
+            ],
+            "reopen and set the target list"
+        );
+    }
+
+    #[test]
+    fn close_merge_request_args_close_the_mr() {
+        assert_eq!(close_merge_request_args(7), ["mr", "close", "7"]);
     }
 
     #[test]
@@ -1780,6 +1939,23 @@ mod tests {
                 "--remove-source-branch",
                 "--yes"
             ]
+        );
+    }
+
+    #[test]
+    fn open_merge_request_number_reads_the_listed_mr() {
+        assert_eq!(parse_open_merge_request_number("[]").unwrap(), None);
+        assert_eq!(
+            parse_open_merge_request_number(r#"[{"iid":12}]"#).unwrap(),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn open_merge_request_number_takes_the_first_listed_mr() {
+        assert_eq!(
+            parse_open_merge_request_number(r#"[{"iid":12},{"iid":34}]"#).unwrap(),
+            Some(12)
         );
     }
 }

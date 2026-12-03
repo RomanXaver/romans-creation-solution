@@ -73,6 +73,90 @@ pub fn matching_column(columns: &[String], wanted: BoardMove) -> Option<&str> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropAction {
+    Stay,
+    Move,
+    Start,
+    CleanUp,
+}
+
+pub fn drop_action(columns: &[String], from: &str, to: &str, has_task: bool) -> DropAction {
+    if from == to {
+        return DropAction::Stay;
+    }
+    let Some(in_progress) = matching_column(columns, BoardMove::InProgress) else {
+        return DropAction::Move;
+    };
+    if to == in_progress {
+        return if has_task {
+            DropAction::Move
+        } else {
+            DropAction::Start
+        };
+    }
+    if to == CLOSED_COLUMN && has_task {
+        return DropAction::CleanUp;
+    }
+    let position = |name: &str| columns.iter().position(|column| column == name);
+    let Some(to_position) = position(to) else {
+        return DropAction::Move;
+    };
+    let left_of_in_progress = Some(to_position) < position(in_progress);
+    if has_task && left_of_in_progress {
+        return DropAction::CleanUp;
+    }
+    DropAction::Move
+}
+
+pub fn can_start_task(column: &str) -> bool {
+    column == OPEN_COLUMN || column == NO_STATUS_COLUMN
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnChange {
+    pub reopen: bool,
+    pub close: bool,
+    pub set: Option<String>,
+}
+
+pub fn column_change(closed: bool, to: &str) -> ColumnChange {
+    if to == CLOSED_COLUMN {
+        return ColumnChange {
+            reopen: false,
+            close: !closed,
+            set: None,
+        };
+    }
+    let set = (to != OPEN_COLUMN && to != NO_STATUS_COLUMN).then(|| to.to_string());
+    ColumnChange {
+        reopen: closed,
+        close: false,
+        set,
+    }
+}
+
+pub struct IssueMove<'a> {
+    pub id: u64,
+    pub from: &'a str,
+    pub to: &'a str,
+}
+
+pub fn remove_remote_work(
+    provider: &dyn Provider,
+    branch: Option<&str>,
+    issue_move: IssueMove,
+    delete_branch: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    if let Some(branch) = branch {
+        if let Some(number) = provider.open_merge_request_number(branch)? {
+            provider.close_merge_request(number)?;
+        }
+        delete_branch(branch)?;
+    }
+    provider.move_to_column(issue_move.id, issue_move.from, issue_move.to)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Comment {
     pub author: String,
@@ -223,6 +307,9 @@ pub trait Provider: Send + Sync {
     fn merge_when_ready(&self, number: u64) -> Result<()>;
     fn merge(&self, number: u64) -> Result<()>;
     fn has_merge_request(&self, source: &str) -> Result<bool>;
+    fn move_to_column(&self, id: u64, from: &str, to: &str) -> Result<()>;
+    fn close_merge_request(&self, number: u64) -> Result<()>;
+    fn open_merge_request_number(&self, source: &str) -> Result<Option<u64>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -703,6 +790,226 @@ mod tests {
         }
     }
 
+    fn board_columns() -> Vec<String> {
+        labels(&["Open", "Todo", "In Progress", "Review", "Closed"])
+    }
+
+    #[test]
+    fn a_drop_on_the_same_column_does_nothing() {
+        let columns = board_columns();
+
+        for has_task in [false, true] {
+            assert_eq!(
+                drop_action(&columns, "Todo", "Todo", has_task),
+                DropAction::Stay,
+                "has_task {has_task}"
+            );
+            assert_eq!(
+                drop_action(&columns, "In Progress", "In Progress", has_task),
+                DropAction::Stay,
+                "has_task {has_task}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drop_on_another_column_is_a_plain_move() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "Open", "Todo", false),
+            DropAction::Move,
+            "left of in progress without a task"
+        );
+        assert_eq!(
+            drop_action(&columns, "In Progress", "Review", true),
+            DropAction::Move,
+            "right of in progress with a task"
+        );
+        assert_eq!(
+            drop_action(&columns, "Todo", "Closed", false),
+            DropAction::Move,
+            "right of in progress without a task"
+        );
+    }
+
+    #[test]
+    fn a_drop_left_of_in_progress_with_a_task_cleans_up() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "In Progress", "Todo", true),
+            DropAction::CleanUp,
+            "Todo is left of In Progress"
+        );
+        assert_eq!(
+            drop_action(&columns, "Review", "Open", true),
+            DropAction::CleanUp,
+            "Open is left of In Progress"
+        );
+    }
+
+    #[test]
+    fn a_drop_left_of_in_progress_without_a_task_only_moves() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "Review", "Todo", false),
+            DropAction::Move,
+            "no task to clean up"
+        );
+    }
+
+    #[test]
+    fn a_drop_on_in_progress_without_a_task_starts_it() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "Todo", "In Progress", false),
+            DropAction::Start,
+            "no task yet"
+        );
+    }
+
+    #[test]
+    fn a_drop_on_in_progress_with_a_task_only_moves() {
+        let columns = board_columns();
+
+        assert_eq!(
+            drop_action(&columns, "Review", "In Progress", true),
+            DropAction::Move,
+            "task already exists"
+        );
+    }
+
+    #[test]
+    fn a_task_dropped_on_closed_cleans_up_and_on_a_later_column_only_moves() {
+        let columns = board_columns();
+
+        for from in ["In Progress", "Review"] {
+            assert_eq!(
+                drop_action(&columns, from, "Closed", true),
+                DropAction::CleanUp,
+                "{from} -> Closed with a task"
+            );
+        }
+        assert_eq!(
+            drop_action(&columns, "In Progress", "Review", true),
+            DropAction::Move,
+            "In Progress -> Review with a task"
+        );
+    }
+
+    #[test]
+    fn a_task_can_be_started_only_from_open_or_no_status() {
+        for column in [OPEN_COLUMN, NO_STATUS_COLUMN] {
+            assert!(can_start_task(column), "{column}");
+        }
+        for column in ["Todo", "In Progress", "Review", CLOSED_COLUMN] {
+            assert!(!can_start_task(column), "{column}");
+        }
+    }
+
+    #[test]
+    fn a_drop_on_an_unknown_column_only_moves() {
+        let columns = board_columns();
+
+        for has_task in [false, true] {
+            assert_eq!(
+                drop_action(&columns, "In Progress", "Archive", has_task),
+                DropAction::Move,
+                "has_task {has_task}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_board_without_in_progress_never_starts_or_cleans_up() {
+        let columns = labels(&["Open", "Blocked", "Closed"]);
+
+        for has_task in [false, true] {
+            for (from, to) in [("Blocked", "Open"), ("Open", "Blocked"), ("Open", "Closed")] {
+                assert_eq!(
+                    drop_action(&columns, from, to, has_task),
+                    DropAction::Move,
+                    "{from} -> {to}, has_task {has_task}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moving_to_a_list_column_sets_it() {
+        assert_eq!(
+            column_change(false, "Todo"),
+            ColumnChange {
+                reopen: false,
+                close: false,
+                set: Some("Todo".to_string()),
+            },
+            "open issue to a list column"
+        );
+    }
+
+    #[test]
+    fn moving_to_closed_closes_and_clears() {
+        assert_eq!(
+            column_change(false, CLOSED_COLUMN),
+            ColumnChange {
+                reopen: false,
+                close: true,
+                set: None,
+            },
+            "open issue to Closed"
+        );
+        assert_eq!(
+            column_change(true, CLOSED_COLUMN),
+            ColumnChange {
+                reopen: false,
+                close: false,
+                set: None,
+            },
+            "already closed issue to Closed"
+        );
+    }
+
+    #[test]
+    fn moving_a_closed_issue_to_a_list_reopens_and_sets_it() {
+        assert_eq!(
+            column_change(true, "Todo"),
+            ColumnChange {
+                reopen: true,
+                close: false,
+                set: Some("Todo".to_string()),
+            },
+            "closed issue to a list column"
+        );
+    }
+
+    #[test]
+    fn moving_to_open_or_no_status_reopens_and_clears() {
+        for to in [OPEN_COLUMN, NO_STATUS_COLUMN] {
+            assert_eq!(
+                column_change(true, to),
+                ColumnChange {
+                    reopen: true,
+                    close: false,
+                    set: None,
+                },
+                "closed issue to {to}"
+            );
+            assert_eq!(
+                column_change(false, to),
+                ColumnChange {
+                    reopen: false,
+                    close: false,
+                    set: None,
+                },
+                "open issue to {to}"
+            );
+        }
+    }
+
     #[test]
     fn github_com_over_https_and_ssh_is_github() {
         assert_eq!(
@@ -1031,5 +1338,162 @@ mod tests {
             42
         );
         assert!(parse_created_number("done\n").is_err());
+    }
+
+    struct RecordingProvider {
+        calls: std::sync::Mutex<Vec<String>>,
+        fail_at: Option<&'static str>,
+    }
+
+    impl RecordingProvider {
+        fn new(fail_at: Option<&'static str>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail_at,
+            }
+        }
+
+        fn record(&self, call: &'static str) -> Result<()> {
+            self.calls.lock().unwrap().push(call.to_string());
+            if self.fail_at == Some(call) {
+                bail!("{call} failed");
+            }
+            Ok(())
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Provider for RecordingProvider {
+        fn kind(&self) -> ProviderKind {
+            unimplemented!()
+        }
+        fn board(&self) -> Result<Board> {
+            unimplemented!()
+        }
+        fn issue(&self, _: u64) -> Result<IssueDetail> {
+            unimplemented!()
+        }
+        fn create_issue(&self, _: &str, _: &str) -> Result<Issue> {
+            unimplemented!()
+        }
+        fn move_issue(&self, _: u64, _: BoardMove) -> Result<()> {
+            unimplemented!()
+        }
+        fn assign_to_me(&self, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn merge_requests(&self) -> Result<Vec<MergeRequest>> {
+            unimplemented!()
+        }
+        fn recently_merged(&self) -> Result<Vec<MergeRequest>> {
+            unimplemented!()
+        }
+        fn merge_request_for_branch(&self, _: &str) -> Result<Option<MergeRequest>> {
+            unimplemented!()
+        }
+        fn diff(&self, _: u64) -> Result<String> {
+            unimplemented!()
+        }
+        fn threads(&self, _: u64) -> Result<Vec<ReviewThread>> {
+            unimplemented!()
+        }
+        fn comments_to_fix(&self, _: u64) -> Result<(Vec<ReviewThread>, Vec<Comment>)> {
+            unimplemented!()
+        }
+        fn mark_ready(&self, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn submit_review(
+            &self,
+            _: u64,
+            _: ReviewVerdict,
+            _: &str,
+            _: &[DraftComment],
+        ) -> Result<ReviewOutcome> {
+            unimplemented!()
+        }
+        fn head_ref(&self, _: u64) -> String {
+            unimplemented!()
+        }
+        fn conversation(&self, _: u64) -> Result<Vec<Comment>> {
+            unimplemented!()
+        }
+        fn comment_on_merge_request(&self, _: u64, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn comment_on_line(&self, _: u64, _: &DraftComment) -> Result<()> {
+            unimplemented!()
+        }
+        fn reply_to_thread(&self, _: u64, _: &str, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn comment_on_issue(&self, _: u64, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn create_merge_request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<CreatedMergeRequest> {
+            unimplemented!()
+        }
+        fn merge_when_ready(&self, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn merge(&self, _: u64) -> Result<()> {
+            unimplemented!()
+        }
+        fn has_merge_request(&self, _: &str) -> Result<bool> {
+            unimplemented!()
+        }
+        fn move_to_column(&self, _: u64, _: &str, _: &str) -> Result<()> {
+            self.record("move issue")
+        }
+        fn close_merge_request(&self, _: u64) -> Result<()> {
+            self.record("close mr")
+        }
+        fn open_merge_request_number(&self, _: &str) -> Result<Option<u64>> {
+            self.record("find mr").map(|()| Some(7))
+        }
+    }
+
+    fn remote_cleanup(provider: &RecordingProvider) -> Result<()> {
+        let issue_move = IssueMove {
+            id: 7,
+            from: "Review",
+            to: "Open",
+        };
+        remove_remote_work(provider, Some("feat/7-x"), issue_move, |_| {
+            provider.record("delete branch")
+        })
+    }
+
+    #[test]
+    fn remote_cleanup_closes_the_mr_then_deletes_the_branch_then_moves_the_issue_to_open() {
+        let provider = RecordingProvider::new(None);
+
+        remote_cleanup(&provider).unwrap();
+
+        assert_eq!(
+            provider.calls(),
+            ["find mr", "close mr", "delete branch", "move issue"]
+        );
+    }
+
+    #[test]
+    fn remote_cleanup_stops_at_the_first_failure() {
+        let steps = ["find mr", "close mr", "delete branch", "move issue"];
+        for (index, step) in steps.iter().enumerate() {
+            let provider = RecordingProvider::new(Some(step));
+
+            assert!(remote_cleanup(&provider).is_err(), "{step} fails");
+
+            assert_eq!(provider.calls(), steps[..=index], "stops at {step}");
+        }
     }
 }

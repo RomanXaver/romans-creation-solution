@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use crate::provider::{
     Board, BoardMove, CLOSED_COLUMN, Comment, CreatedMergeRequest, DiffSide, DraftComment, Issue,
     IssueDetail, Label, MergeRequest, MrState, NO_STATUS_COLUMN, OPEN_COLUMN, Pipeline, Provider,
-    ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago,
-    matching_column, normalize_color, origin, owned, parse_any_listed, parse_created_merge_request,
-    parse_created_number, parse_remote,
+    ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, column_change,
+    days_ago, matching_column, normalize_color, origin, owned, parse_any_listed,
+    parse_created_merge_request, parse_created_number, parse_remote,
 };
 
 const ISSUE_FRAGMENT: &str = r#"fragment issue on Issue { number title body url state closedAt
@@ -40,7 +40,7 @@ const ISSUE_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int
 const MOVE_TARGET_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     projectsV2(first: 1) { nodes { ...project } }
-    issue(number: $number) { id projectItems(first: 20) { nodes { id project { id } } } } } }"#;
+    issue(number: $number) { id state projectItems(first: 20) { nodes { id project { id } } } } } }"#;
 
 const ADD_ITEM_MUTATION: &str = r#"mutation($project: ID!, $content: ID!) {
   addProjectV2ItemById(input: {projectId: $project, contentId: $content}) { item { id } } }"#;
@@ -48,6 +48,10 @@ const ADD_ITEM_MUTATION: &str = r#"mutation($project: ID!, $content: ID!) {
 const SET_STATUS_MUTATION: &str = r#"mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field,
     value: {singleSelectOptionId: $option}}) { projectV2Item { id } } }"#;
+
+const CLEAR_STATUS_MUTATION: &str = r#"mutation($project: ID!, $item: ID!, $field: ID!) {
+  clearProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field}) {
+    projectV2Item { id } } }"#;
 
 const PULL_REQUESTS_QUERY: &str = r#"query($q: String!, $first: Int!) {
   search(query: $q, type: ISSUE, first: $first) { nodes { ... on PullRequest {
@@ -227,6 +231,7 @@ struct ProjectWithField {
 #[serde(rename_all = "camelCase")]
 struct IssueItems {
     id: String,
+    state: Option<IssueState>,
     project_items: Nodes<ItemNode>,
 }
 
@@ -247,7 +252,7 @@ struct MoveTargetRepository {
 pub struct MoveTarget {
     pub project_id: String,
     pub field_id: String,
-    pub option_id: String,
+    pub option_id: Option<String>,
     pub issue_id: String,
     pub item_id: Option<String>,
 }
@@ -501,26 +506,23 @@ pub fn parse_issue_detail(json: &str) -> Result<IssueDetail> {
     })
 }
 
-pub fn parse_move_target(json: &str, to: BoardMove) -> Result<Option<MoveTarget>> {
+pub fn parse_issue_closed(json: &str) -> Result<bool> {
     let repository: MoveTargetRepository = parse_repository(json)?;
-    let Some(project) = repository.projects_v2.nodes.into_iter().next() else {
-        return Ok(None);
-    };
-    let Some(field) = project.field else {
-        return Ok(None);
-    };
-    let names: Vec<String> = field
-        .options
-        .iter()
-        .map(|option| option.name.clone())
-        .collect();
-    let Some(option) = matching_column(&names, to).and_then(|wanted| {
-        field
-            .options
-            .into_iter()
-            .find(|option| option.name == wanted)
-    }) else {
-        return Ok(None);
+    Ok(repository.issue.state == Some(IssueState::Closed))
+}
+
+fn column_target(repository: MoveTargetRepository, column: Option<&str>) -> Option<MoveTarget> {
+    let project = repository.projects_v2.nodes.into_iter().next()?;
+    let field = project.field?;
+    let option_id = match column {
+        Some(name) => Some(
+            field
+                .options
+                .into_iter()
+                .find(|option| option.name == name)?
+                .id,
+        ),
+        None => None,
     };
     let item_id = repository
         .issue
@@ -529,13 +531,88 @@ pub fn parse_move_target(json: &str, to: BoardMove) -> Result<Option<MoveTarget>
         .into_iter()
         .find(|item| item.project.id == project.id)
         .map(|item| item.id);
-    Ok(Some(MoveTarget {
+    Some(MoveTarget {
         project_id: project.id,
         field_id: field.id,
-        option_id: option.id,
+        option_id,
         issue_id: repository.issue.id,
         item_id,
-    }))
+    })
+}
+
+pub fn parse_column_target(json: &str, column: Option<&str>) -> Result<Option<MoveTarget>> {
+    Ok(column_target(parse_repository(json)?, column))
+}
+
+pub fn parse_target_for(json: &str, closed: bool, to: &str) -> Result<Option<MoveTarget>> {
+    if to != CLOSED_COLUMN
+        && let Some(target) = parse_column_target(json, Some(to))?
+    {
+        return Ok(Some(target));
+    }
+    parse_column_target(json, column_change(closed, to).set.as_deref())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GitHubMove {
+    pub target: Option<MoveTarget>,
+    pub steps: Vec<GitHubStep>,
+}
+
+pub fn column_move(json: &str, closed: bool, to: &str) -> Result<GitHubMove> {
+    let target = parse_target_for(json, closed, to)?;
+    let steps = github_move_steps(closed, to, target.as_ref());
+    Ok(GitHubMove { target, steps })
+}
+
+pub fn board_move_steps(json: &str, to: BoardMove) -> Result<Option<GitHubMove>> {
+    let Some(column) = parse_status_column(json, to)? else {
+        return Ok(None);
+    };
+    column_move(json, false, &column).map(Some)
+}
+
+pub fn parse_status_column(json: &str, to: BoardMove) -> Result<Option<String>> {
+    let repository: MoveTargetRepository = parse_repository(json)?;
+    let names: Vec<String> = repository
+        .projects_v2
+        .nodes
+        .first()
+        .map(|project| status_names(project).map(str::to_string).collect())
+        .unwrap_or_default();
+    Ok(matching_column(&names, to).map(str::to_string))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubStep {
+    Close,
+    Reopen,
+    AddItem,
+    SetStatus,
+    ClearStatus,
+}
+
+pub fn github_move_steps(closed: bool, to: &str, target: Option<&MoveTarget>) -> Vec<GitHubStep> {
+    let change = column_change(closed, to);
+    let mut steps = Vec::new();
+    if change.close {
+        steps.push(GitHubStep::Close);
+    }
+    if change.reopen {
+        steps.push(GitHubStep::Reopen);
+    }
+    let Some(target) = target else {
+        return steps;
+    };
+    if target.option_id.is_some() {
+        if target.item_id.is_none() {
+            steps.push(GitHubStep::AddItem);
+        }
+        steps.push(GitHubStep::SetStatus);
+    } else if target.item_id.is_some() {
+        steps.push(GitHubStep::ClearStatus);
+    }
+    steps
 }
 
 fn pipeline(commits: &Nodes<CommitNode>) -> Pipeline {
@@ -780,6 +857,34 @@ pub fn set_status_args(target: &MoveTarget, item_id: &str) -> Vec<String> {
     )
 }
 
+pub fn clear_status_args(target: &MoveTarget, item_id: &str) -> Vec<String> {
+    graphql_args(
+        CLEAR_STATUS_MUTATION,
+        &[
+            ("project", json!(target.project_id)),
+            ("item", json!(item_id)),
+            ("field", json!(target.field_id)),
+        ],
+    )
+}
+
+pub fn close_issue_args(id: u64) -> Vec<String> {
+    owned(&["issue", "close", &id.to_string()])
+}
+
+pub fn reopen_issue_args(id: u64) -> Vec<String> {
+    owned(&["issue", "reopen", &id.to_string()])
+}
+
+pub fn close_merge_request_args(number: u64) -> Vec<String> {
+    owned(&["pr", "close", &number.to_string()])
+}
+
+pub fn parse_open_merge_request_number(stdout: &str) -> Result<Option<u64>> {
+    let listed: Vec<Value> = serde_json::from_str(stdout).context("read the merge request list")?;
+    Ok(listed.first().and_then(|entry| entry["number"].as_u64()))
+}
+
 pub fn review_args(owner_repo: &str, number: u64) -> Vec<String> {
     owned(&[
         "api",
@@ -981,6 +1086,39 @@ impl GitHub {
         self.gh(&graphql_args(query, &vars))
     }
 
+    fn move_target_json(&self, id: u64) -> Result<String> {
+        let query = format!("{MOVE_TARGET_QUERY}\n{PROJECT_FRAGMENT}");
+        self.graphql(&query, &[("number", json!(id))])
+    }
+
+    fn add_item(&self, target: &MoveTarget) -> Result<String> {
+        let added: Value = parse(&self.gh(&add_item_args(target))?)?;
+        Ok(added["addProjectV2ItemById"]["item"]["id"]
+            .as_str()
+            .context("gh returned no project item")?
+            .to_string())
+    }
+
+    fn run_move(&self, id: u64, planned: GitHubMove) -> Result<()> {
+        let GitHubMove { target, steps } = planned;
+        let mut item_id = target.as_ref().and_then(|target| target.item_id.clone());
+        for step in steps {
+            match (step, target.as_ref(), item_id.as_deref()) {
+                (GitHubStep::Close, _, _) => drop(self.gh(&close_issue_args(id))?),
+                (GitHubStep::Reopen, _, _) => drop(self.gh(&reopen_issue_args(id))?),
+                (GitHubStep::AddItem, Some(target), _) => item_id = Some(self.add_item(target)?),
+                (GitHubStep::SetStatus, Some(target), Some(item)) => {
+                    drop(self.gh(&set_status_args(target, item))?)
+                }
+                (GitHubStep::ClearStatus, Some(target), Some(item)) => {
+                    drop(self.gh(&clear_status_args(target, item))?)
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn checks(&self, number: u64) -> Result<Checks> {
         checks_from(self.gh(&pr_checks_args(number)))
     }
@@ -1036,26 +1174,14 @@ impl Provider for GitHub {
     }
 
     fn move_issue(&self, id: u64, to: BoardMove) -> Result<()> {
-        let query = format!("{MOVE_TARGET_QUERY}\n{PROJECT_FRAGMENT}");
-        let json = self.graphql(&query, &[("number", json!(id))])?;
-        let Some(target) = parse_move_target(&json, to)? else {
+        let Some(planned) = board_move_steps(&self.move_target_json(id)?, to)? else {
             log::info!(
                 "not moving issue #{id}: no linked GitHub Project has a status for {}",
                 to.title()
             );
             return Ok(());
         };
-        let item_id = match &target.item_id {
-            Some(item_id) => item_id.clone(),
-            None => {
-                let added: Value = parse(&self.gh(&add_item_args(&target))?)?;
-                added["addProjectV2ItemById"]["item"]["id"]
-                    .as_str()
-                    .context("gh returned no project item")?
-                    .to_string()
-            }
-        };
-        self.gh(&set_status_args(&target, &item_id)).map(drop)
+        self.run_move(id, planned)
     }
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
@@ -1161,6 +1287,23 @@ impl Provider for GitHub {
 
     fn has_merge_request(&self, source: &str) -> Result<bool> {
         parse_any_listed(&self.gh(&pull_requests_for_branch_args(source))?)
+    }
+
+    fn move_to_column(&self, id: u64, _from: &str, to: &str) -> Result<()> {
+        let json = self.move_target_json(id)?;
+        let planned = column_move(&json, parse_issue_closed(&json)?, to)?;
+        if planned.target.is_none() {
+            log::info!("not setting a status on issue #{id}: no linked GitHub Project has {to}");
+        }
+        self.run_move(id, planned)
+    }
+
+    fn close_merge_request(&self, number: u64) -> Result<()> {
+        self.gh(&close_merge_request_args(number)).map(drop)
+    }
+
+    fn open_merge_request_number(&self, source: &str) -> Result<Option<u64>> {
+        parse_open_merge_request_number(&self.gh(&pull_requests_for_branch_args(source))?)
     }
 
     fn merge_when_ready(&self, number: u64) -> Result<()> {
@@ -1332,17 +1475,21 @@ mod tests {
         assert_eq!(detail.linked_mrs, [190]);
     }
 
+    fn status_target(json: &str, to: BoardMove) -> Option<MoveTarget> {
+        let column = parse_status_column(json, to).unwrap()?;
+        parse_column_target(json, Some(&column)).unwrap()
+    }
+
     #[test]
     fn move_target_is_the_status_option_matching_in_progress() {
-        let target =
-            parse_move_target(&fixture("move_target.json"), BoardMove::InProgress).unwrap();
+        let target = status_target(&fixture("move_target.json"), BoardMove::InProgress);
 
         assert_eq!(
             target,
             Some(MoveTarget {
                 project_id: "PVT_project1".to_string(),
                 field_id: "PVTSSF_status1".to_string(),
-                option_id: "opt_progress".to_string(),
+                option_id: Some("opt_progress".to_string()),
                 issue_id: "I_issue187".to_string(),
                 item_id: Some("PVTI_item187".to_string()),
             })
@@ -1351,8 +1498,7 @@ mod tests {
 
     #[test]
     fn moving_to_a_status_the_project_lacks_has_no_target() {
-        let target =
-            parse_move_target(&fixture("move_target.json"), BoardMove::ReadyToReview).unwrap();
+        let target = status_target(&fixture("move_target.json"), BoardMove::ReadyToReview);
         assert_eq!(target, None);
     }
 
@@ -1361,10 +1507,7 @@ mod tests {
         let json = r#"{"data":{"repository":{"projectsV2":{"nodes":[]},
             "issue":{"id":"I_1","projectItems":{"nodes":[]}}}}}"#;
 
-        assert_eq!(
-            parse_move_target(json, BoardMove::InProgress).unwrap(),
-            None
-        );
+        assert_eq!(status_target(json, BoardMove::InProgress), None);
     }
 
     #[test]
@@ -1372,10 +1515,7 @@ mod tests {
         let json = r#"{"data":{"repository":{"projectsV2":{"nodes":[{"id":"P","field":null}]},
             "issue":{"id":"I_1","projectItems":{"nodes":[]}}}}}"#;
 
-        assert_eq!(
-            parse_move_target(json, BoardMove::InProgress).unwrap(),
-            None
-        );
+        assert_eq!(status_target(json, BoardMove::InProgress), None);
     }
 
     #[test]
@@ -1385,9 +1525,248 @@ mod tests {
             "issue":{"id":"I","projectItems":{"nodes":[{"id":"ITEM","project":{"id":"OTHER"}}]}}}}}"#;
 
         assert_eq!(
-            parse_move_target(json, BoardMove::InProgress).unwrap(),
+            status_target(json, BoardMove::InProgress),
             Some(target(None))
         );
+    }
+
+    fn fixture_target(option_id: Option<&str>) -> MoveTarget {
+        MoveTarget {
+            project_id: "PVT_project1".to_string(),
+            field_id: "PVTSSF_status1".to_string(),
+            option_id: option_id.map(str::to_string),
+            issue_id: "I_issue187".to_string(),
+            item_id: Some("PVTI_item187".to_string()),
+        }
+    }
+
+    #[test]
+    fn github_column_target_finds_the_status_option_by_name() {
+        let json = fixture("move_target.json");
+        let no_project = r#"{"data":{"repository":{"projectsV2":{"nodes":[]},
+            "issue":{"id":"I_1","state":"OPEN","projectItems":{"nodes":[]}}}}}"#;
+
+        assert_eq!(
+            parse_column_target(&json, Some("Done")).unwrap(),
+            Some(fixture_target(Some("opt_done"))),
+            "the option named Done"
+        );
+        assert_eq!(
+            parse_column_target(&json, Some("Todo")).unwrap(),
+            Some(fixture_target(Some("opt_todo"))),
+            "the option named Todo"
+        );
+        assert_eq!(
+            parse_column_target(&json, Some("done")).unwrap(),
+            None,
+            "the name must match exactly"
+        );
+        assert_eq!(
+            parse_column_target(&json, Some("Review")).unwrap(),
+            None,
+            "no option named Review"
+        );
+        assert_eq!(
+            parse_column_target(no_project, Some("Done")).unwrap(),
+            None,
+            "no linked project"
+        );
+    }
+
+    #[test]
+    fn github_no_status_gives_a_clearing_target() {
+        assert_eq!(
+            parse_column_target(&fixture("move_target.json"), None).unwrap(),
+            Some(fixture_target(None)),
+            "no option means clear the status"
+        );
+    }
+
+    #[test]
+    fn github_reads_whether_the_issue_is_closed() {
+        let with_state = |state: &str| {
+            format!(
+                r#"{{"data":{{"repository":{{"projectsV2":{{"nodes":[]}},
+                "issue":{{"id":"I_1","state":"{state}","projectItems":{{"nodes":[]}}}}}}}}}}"#
+            )
+        };
+
+        assert!(
+            parse_issue_closed(&with_state("CLOSED")).unwrap(),
+            "a CLOSED issue is closed"
+        );
+        assert!(
+            !parse_issue_closed(&with_state("OPEN")).unwrap(),
+            "an OPEN issue is not closed"
+        );
+        assert!(
+            !parse_issue_closed(&fixture("move_target.json")).unwrap(),
+            "the fixture issue is open"
+        );
+    }
+
+    #[test]
+    fn github_clear_status_args_clear_the_status_field() {
+        let mut clearing = target(Some("ITEM"));
+        clearing.option_id = None;
+
+        let args = clear_status_args(&clearing, "ITEM");
+
+        assert_eq!(args[..3], ["api", "graphql", "-f"], "a graphql call");
+        assert!(
+            args[3].starts_with("query=mutation")
+                && args[3].contains("clearProjectV2ItemFieldValue"),
+            "clears the field value: {}",
+            args[3]
+        );
+        for field in ["project=P", "item=ITEM", "field=F"] {
+            assert!(
+                args[4..].contains(&field.to_string()),
+                "passes {field}: {args:?}"
+            );
+        }
+        assert!(
+            !args[4..].iter().any(|arg| arg.starts_with("option=")),
+            "passes no option: {args:?}"
+        );
+    }
+
+    #[test]
+    fn github_close_and_reopen_issue_args() {
+        assert_eq!(close_issue_args(7), ["issue", "close", "7"]);
+        assert_eq!(reopen_issue_args(7), ["issue", "reopen", "7"]);
+    }
+
+    fn clearing_target(item_id: Option<&str>) -> MoveTarget {
+        MoveTarget {
+            option_id: None,
+            ..target(item_id)
+        }
+    }
+
+    #[test]
+    fn github_move_steps_close_or_reopen_before_setting_or_clearing_the_status() {
+        assert_eq!(
+            github_move_steps(true, "Todo", Some(&target(Some("ITEM")))),
+            [GitHubStep::Reopen, GitHubStep::SetStatus],
+            "a closed issue to a status column"
+        );
+        assert_eq!(
+            github_move_steps(true, "Todo", Some(&target(None))),
+            [
+                GitHubStep::Reopen,
+                GitHubStep::AddItem,
+                GitHubStep::SetStatus
+            ],
+            "a closed issue not yet in the project"
+        );
+        assert_eq!(
+            github_move_steps(false, CLOSED_COLUMN, Some(&clearing_target(Some("ITEM")))),
+            [GitHubStep::Close, GitHubStep::ClearStatus],
+            "an open issue to Closed"
+        );
+    }
+
+    #[test]
+    fn github_a_status_named_open_is_set_not_cleared() {
+        let json = r#"{"data":{"repository":{"projectsV2":{"nodes":[{"id":"P",
+            "field":{"id":"F","options":[{"id":"O_open","name":"Open"}]}}]},
+            "issue":{"id":"I","state":"CLOSED","projectItems":{"nodes":[{"id":"ITEM","project":{"id":"P"}}]}}}}}"#;
+
+        let open = parse_target_for(json, true, OPEN_COLUMN).unwrap();
+
+        assert_eq!(
+            open,
+            Some(MoveTarget {
+                option_id: Some("O_open".to_string()),
+                ..target(Some("ITEM"))
+            }),
+            "the option named Open"
+        );
+        assert_eq!(
+            github_move_steps(true, OPEN_COLUMN, open.as_ref()),
+            [GitHubStep::Reopen, GitHubStep::SetStatus],
+            "reopen, then set the Open status"
+        );
+        assert_eq!(
+            parse_target_for(json, false, CLOSED_COLUMN).unwrap(),
+            Some(clearing_target(Some("ITEM"))),
+            "Closed still clears"
+        );
+    }
+
+    #[test]
+    fn github_move_issue_never_reopens_a_closed_issue() {
+        let closed_issue = |status: &str, item_project: &str| {
+            format!(
+                r#"{{"data":{{"repository":{{"projectsV2":{{"nodes":[{{"id":"P",
+                "field":{{"id":"F","options":[{{"id":"O","name":"{status}"}}]}}}}]}},
+                "issue":{{"id":"I","state":"CLOSED","projectItems":{{"nodes":[
+                {{"id":"ITEM","project":{{"id":"{item_project}"}}}}]}}}}}}}}}}"#
+            )
+        };
+        let in_project = closed_issue("In Progress", "P");
+        assert!(
+            parse_issue_closed(&in_project).unwrap(),
+            "the issue is closed"
+        );
+
+        assert_eq!(
+            board_move_steps(&in_project, BoardMove::InProgress).unwrap(),
+            Some(GitHubMove {
+                target: Some(target(Some("ITEM"))),
+                steps: vec![GitHubStep::SetStatus],
+            }),
+            "only the status is set"
+        );
+        assert_eq!(
+            board_move_steps(&closed_issue("In Progress", "OTHER"), BoardMove::InProgress)
+                .unwrap()
+                .map(|planned| planned.steps),
+            Some(vec![GitHubStep::AddItem, GitHubStep::SetStatus]),
+            "added to the project, then the status is set"
+        );
+        assert_eq!(
+            board_move_steps(&closed_issue("Backlog", "P"), BoardMove::InProgress).unwrap(),
+            None,
+            "no status matches in progress"
+        );
+    }
+
+    #[test]
+    fn github_move_steps_clear_nothing_without_a_project_item() {
+        assert_eq!(
+            github_move_steps(false, CLOSED_COLUMN, Some(&clearing_target(None))),
+            [GitHubStep::Close],
+            "to Closed"
+        );
+        assert_eq!(
+            github_move_steps(true, OPEN_COLUMN, Some(&clearing_target(None))),
+            [GitHubStep::Reopen],
+            "to Open"
+        );
+    }
+
+    #[test]
+    fn github_move_steps_without_a_status_option_only_close_or_reopen() {
+        let json = fixture("move_target.json");
+        let missing = parse_column_target(&json, Some("Review")).unwrap();
+
+        assert_eq!(
+            github_move_steps(true, "Review", missing.as_ref()),
+            [GitHubStep::Reopen],
+            "a closed issue"
+        );
+        assert_eq!(
+            github_move_steps(false, "Review", missing.as_ref()),
+            [],
+            "an open issue"
+        );
+    }
+
+    #[test]
+    fn close_merge_request_args_close_the_mr() {
+        assert_eq!(close_merge_request_args(7), ["pr", "close", "7"]);
     }
 
     #[test]
@@ -1537,7 +1916,7 @@ mod tests {
         MoveTarget {
             project_id: "P".to_string(),
             field_id: "F".to_string(),
-            option_id: "O".to_string(),
+            option_id: Some("O".to_string()),
             issue_id: "I".to_string(),
             item_id: item_id.map(str::to_string),
         }
@@ -2054,6 +2433,23 @@ mod tests {
                 "DELETE",
                 "repos/{owner}/{repo}/git/refs/heads/feat/12-cart"
             ]
+        );
+    }
+
+    #[test]
+    fn open_merge_request_number_reads_the_listed_mr() {
+        assert_eq!(parse_open_merge_request_number("[]").unwrap(), None);
+        assert_eq!(
+            parse_open_merge_request_number(r#"[{"number":12}]"#).unwrap(),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn open_merge_request_number_takes_the_first_listed_mr() {
+        assert_eq!(
+            parse_open_merge_request_number(r#"[{"number":12},{"number":34}]"#).unwrap(),
+            Some(12)
         );
     }
 }

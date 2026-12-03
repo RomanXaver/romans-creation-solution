@@ -73,6 +73,23 @@ pub fn task_for_branch(state: &AppState, workspace: WorkspaceId, branch: &str) -
         .map(|t| t.id)
 }
 
+pub fn task_for_issue(state: &AppState, workspace: WorkspaceId, id: u64) -> Option<TaskId> {
+    self::workspace(state, workspace)?
+        .tasks
+        .iter()
+        .find(|t| t.kind == TaskKind::Feature && !t.archived && t.issue == Some(id))
+        .map(|t| t.id)
+}
+
+pub fn task_for_issue_or_branch(
+    state: &AppState,
+    workspace: WorkspaceId,
+    id: u64,
+    branch: &str,
+) -> Option<TaskId> {
+    task_for_issue(state, workspace, id).or_else(|| task_for_branch(state, workspace, branch))
+}
+
 pub fn issue_for_mr(state: &AppState, workspace: WorkspaceId, mr: &MergeRequest) -> Option<u64> {
     task_for_branch(state, workspace, &mr.source_branch)
         .and_then(|task| find_task(state, task)?.1.issue)
@@ -571,6 +588,56 @@ mod tests {
         add_task(&mut state, a, feature_task("one"));
 
         assert_eq!(task_for_branch(&state, b, "feat/one"), None);
+    }
+
+    #[test]
+    fn task_for_issue_finds_the_feature_task_of_the_issue_and_skips_archived_ones() {
+        let mut state = AppState::default();
+        let ws = add_workspace(&mut state, PathBuf::from("/a"), "a".to_string());
+        let mut archived = feature_task("old");
+        archived.issue = Some(7);
+        archived.archived = true;
+        state.workspaces[0].tasks.push(archived);
+        let mut review = new_review_task(3, "Fix cart", PathBuf::from("/wt/a/review-3"));
+        review.issue = Some(7);
+        add_task(&mut state, ws, review);
+        let mut open = feature_task("new");
+        open.issue = Some(7);
+        let open_id = open.id;
+        add_task(&mut state, ws, open);
+
+        assert_eq!(
+            task_for_issue(&state, ws, 7),
+            Some(open_id),
+            "the open feature task of issue 7"
+        );
+        assert_eq!(task_for_issue(&state, ws, 8), None, "no task for issue 8");
+    }
+
+    #[test]
+    fn task_for_issue_or_branch_falls_back_to_the_branch_and_prefers_the_issue() {
+        let mut state = AppState::default();
+        let ws = add_workspace(&mut state, PathBuf::from("/a"), "a".to_string());
+        let on_branch = feature_task("7-fix");
+        let on_branch_id = on_branch.id;
+        add_task(&mut state, ws, on_branch);
+
+        assert_eq!(
+            task_for_issue_or_branch(&state, ws, 7, "feat/7-fix"),
+            Some(on_branch_id),
+            "the branch task without an issue"
+        );
+
+        let mut for_issue = feature_task("other");
+        for_issue.issue = Some(7);
+        let for_issue_id = for_issue.id;
+        add_task(&mut state, ws, for_issue);
+
+        assert_eq!(
+            task_for_issue_or_branch(&state, ws, 7, "feat/7-fix"),
+            Some(for_issue_id),
+            "the issue match wins over the branch match"
+        );
     }
 
     #[test]

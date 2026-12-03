@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 use super::checks::ChecksStatus;
 use super::drafts::{MemoryDraft, read_memory_draft};
 use super::findings::{Finding, Triage, read_findings, relative_to};
@@ -10,11 +12,12 @@ use super::{
     StageState, StageThread, active_stage, first_prompt, gate_open, move_stage, stage_kind,
     task_files_dir,
 };
+
 use crate::agents::thread::{ThreadId, ThreadOptions, ThreadStatus};
 use crate::inbox::TaskFacts;
 use crate::model::{Task, TaskId, TaskKind};
 use crate::provider::{self, MrState};
-use crate::worktree;
+use crate::{store, worktree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageMark {
@@ -155,6 +158,19 @@ pub fn stage_of_thread(state: &StageState, thread: ThreadId) -> Option<&str> {
 
 pub fn stale_file(kind: StageKind, paths: &StagePaths) -> Option<PathBuf> {
     (kind == StageKind::Review).then(|| paths.review_file.clone())
+}
+
+pub fn delete_task_files(paths: &StagePaths) -> anyhow::Result<()> {
+    if let Some(plan) = &paths.plan {
+        store::remove_if_present(plan)?;
+    }
+    store::remove_if_present(&paths.review_file)?;
+    match std::fs::remove_dir_all(&paths.files_dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("delete {}", paths.files_dir.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn record_new_thread(
@@ -1331,6 +1347,36 @@ mod tests {
         assert_eq!(ctx.review_file, paths.review_file);
         assert_eq!(ctx.memory_file, paths.memory_file);
         assert_eq!(ctx.default_branch, "main");
+    }
+
+    #[test]
+    fn delete_task_files_removes_the_plan_the_review_file_and_the_task_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let plans = dir.path().join("plans/shop");
+        let reviews = dir.path().join("reviews/shop");
+        let files_dir = dir.path().join("tasks/task-1");
+        for folder in [&plans, &reviews, &files_dir.join("logs")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let paths = StagePaths {
+            files_dir: files_dir.clone(),
+            plan: Some(plans.join("12.md")),
+            review_file: reviews.join("12.json"),
+            memory_file: files_dir.join("memory.md"),
+        };
+        std::fs::write(paths.plan.as_ref().unwrap(), "# Plan").unwrap();
+        std::fs::write(&paths.review_file, "[]").unwrap();
+        std::fs::write(&paths.memory_file, "notes").unwrap();
+        std::fs::write(files_dir.join("logs/run.log"), "log").unwrap();
+        std::fs::write(plans.join("13.md"), "# Other plan").unwrap();
+
+        delete_task_files(&paths).unwrap();
+
+        assert!(!paths.plan.as_ref().unwrap().exists(), "plan file is gone");
+        assert!(!paths.review_file.exists(), "review file is gone");
+        assert!(!files_dir.exists(), "task folder is gone");
+        assert!(plans.join("13.md").exists(), "other plans stay");
+        delete_task_files(&paths).expect("missing files are fine");
     }
 
     #[test]
