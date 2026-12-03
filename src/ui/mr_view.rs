@@ -8,8 +8,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, h_resizable, resizable_panel,
-    resize_handle, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, h_resizable,
+    resizable_panel, resize_handle, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -34,6 +34,12 @@ const CONVERSATION_HEIGHT: f32 = 300.;
 const DETAIL_TOP_SHARE: f32 = 0.5;
 const REPLY_PLACEHOLDER: &str = "Reply (Markdown, Cmd+Enter to post)";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStep {
+    MarkReady,
+    Merge,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MrEvent {
     AddressComments {
@@ -57,6 +63,7 @@ pub struct MergeRequestsView {
     loading: bool,
     fetched: bool,
     marking_ready: Option<u64>,
+    merging: Option<u64>,
     error: Option<SharedString>,
     diff: Entity<DiffPane>,
     conversation: Vec<Comment>,
@@ -70,6 +77,7 @@ pub struct MergeRequestsView {
     detail_task: Task<()>,
     address_task: Task<()>,
     ready_task: Task<()>,
+    merge_task: Task<()>,
     comments_task: Task<()>,
     description_drag: Option<Pixels>,
     _subscriptions: Vec<Subscription>,
@@ -103,6 +111,50 @@ fn mr_summary(mr: &MergeRequest) -> String {
 
 fn can_resolve_conflicts(mr: &MergeRequest) -> bool {
     mr.has_conflicts && !mr.from_fork
+}
+
+pub fn merge_blocked(mr: &MergeRequest) -> bool {
+    mr.has_conflicts || mr.pipeline == Pipeline::Failed
+}
+
+pub fn merge_steps(mr: &MergeRequest) -> Vec<MergeStep> {
+    if mr.draft {
+        return vec![MergeStep::MarkReady, MergeStep::Merge];
+    }
+    vec![MergeStep::Merge]
+}
+
+struct MergeFailure {
+    marked_ready: bool,
+    error: anyhow::Error,
+}
+
+fn run_merge_steps(
+    provider: &dyn Provider,
+    number: u64,
+    steps: &[MergeStep],
+) -> Result<(), MergeFailure> {
+    let mut marked_ready = false;
+    for step in steps {
+        let done = match step {
+            MergeStep::MarkReady => provider.mark_ready(number),
+            MergeStep::Merge => provider.merge(number),
+        };
+        done.map_err(|error| MergeFailure {
+            marked_ready,
+            error,
+        })?;
+        marked_ready |= *step == MergeStep::MarkReady;
+    }
+    Ok(())
+}
+
+fn merge_error(number: u64, failure: &MergeFailure) -> String {
+    let error = &failure.error;
+    if failure.marked_ready {
+        return format!("#{number} was marked ready, but the merge failed: {error:#}");
+    }
+    format!("Could not merge #{number}: {error:#}")
 }
 
 fn pane_side(side: DiffSide) -> PaneSide {
@@ -206,6 +258,7 @@ impl MergeRequestsView {
             loading: false,
             fetched: false,
             marking_ready: None,
+            merging: None,
             error: None,
             diff,
             conversation: Vec::new(),
@@ -219,6 +272,7 @@ impl MergeRequestsView {
             detail_task: Task::ready(()),
             address_task: Task::ready(()),
             ready_task: Task::ready(()),
+            merge_task: Task::ready(()),
             comments_task: Task::ready(()),
             description_drag: None,
             _subscriptions: subscriptions,
@@ -570,6 +624,43 @@ impl MergeRequestsView {
         });
     }
 
+    fn merge(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mr) = self.find(number) else {
+            return;
+        };
+        let steps = merge_steps(mr);
+        self.merging = Some(number);
+        cx.notify();
+        let repo = self.repo_path.clone();
+        let merge = cx.background_spawn(async move {
+            let provider = provider::for_repo(&repo).map_err(|error| MergeFailure {
+                marked_ready: false,
+                error,
+            })?;
+            run_merge_steps(provider.as_ref(), number, &steps)
+        });
+        self.merge_task = cx.spawn_in(window, async move |this, cx| {
+            let result = merge.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.merging = None;
+                match result {
+                    Ok(()) => {
+                        window.push_notification(
+                            Notification::success(format!("#{number} merged")),
+                            cx,
+                        );
+                        this.refresh(window, cx);
+                    }
+                    Err(failure) => {
+                        show_error(&mut this.error, merge_error(number, &failure), window, cx);
+                        this.refresh(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
     fn render_row(&self, ix: usize, mr: &MergeRequest, cx: &Context<Self>) -> AnyElement {
         let number = mr.number;
         let can_address = mr.unresolved_threads > 0;
@@ -630,7 +721,8 @@ impl MergeRequestsView {
                             })
                             .when(mr.draft, |this| {
                                 this.child(self.ready_button(("ready", number), number, cx))
-                            }),
+                            })
+                            .child(self.merge_button(("merge", number), mr, cx)),
                     ),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.select(number, window, cx)))
@@ -716,6 +808,22 @@ impl MergeRequestsView {
             .on_click(cx.listener(move |this, _, window, cx| this.mark_ready(number, window, cx)))
     }
 
+    fn merge_button(
+        &self,
+        id: impl Into<ElementId>,
+        mr: &MergeRequest,
+        cx: &Context<Self>,
+    ) -> Button {
+        let number = mr.number;
+        Button::new(id)
+            .label("Merge")
+            .small()
+            .outline()
+            .disabled(merge_blocked(mr))
+            .loading(self.merging == Some(number))
+            .on_click(cx.listener(move |this, _, window, cx| this.merge(number, window, cx)))
+    }
+
     fn render_detail(&self, cx: &Context<Self>) -> AnyElement {
         let Some(mr) = self.selected_mr() else {
             return task_view::placeholder("Select a merge request", cx);
@@ -745,6 +853,7 @@ impl MergeRequestsView {
                     .when(can_resolve_conflicts(mr), |this| {
                         this.child(self.resolve_button("resolve-selected", mr, cx))
                     })
+                    .child(self.merge_button("merge-selected", mr, cx))
                     .child(self.review_button("review-selected", mr, cx)),
             )
             .child(
@@ -1116,6 +1225,53 @@ mod tests {
                     body: "Rename this".to_string(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn merge_is_blocked_by_conflicts_or_a_failed_pipeline() {
+        let conflicted = MergeRequest {
+            has_conflicts: true,
+            ..merge_request()
+        };
+        let failed = MergeRequest {
+            pipeline: Pipeline::Failed,
+            ..merge_request()
+        };
+
+        assert!(!merge_blocked(&merge_request()));
+        assert!(merge_blocked(&conflicted));
+        assert!(merge_blocked(&failed));
+    }
+
+    #[test]
+    fn a_draft_is_marked_ready_before_merging() {
+        let draft = MergeRequest {
+            draft: true,
+            ..merge_request()
+        };
+
+        assert_eq!(
+            merge_steps(&draft),
+            [MergeStep::MarkReady, MergeStep::Merge]
+        );
+        assert_eq!(merge_steps(&merge_request()), [MergeStep::Merge]);
+    }
+
+    #[test]
+    fn a_merge_that_fails_after_marking_ready_says_so() {
+        let failure = |marked_ready| MergeFailure {
+            marked_ready,
+            error: anyhow::anyhow!("not mergeable"),
+        };
+
+        assert_eq!(
+            merge_error(7, &failure(true)),
+            "#7 was marked ready, but the merge failed: not mergeable"
+        );
+        assert_eq!(
+            merge_error(7, &failure(false)),
+            "Could not merge #7: not mergeable"
         );
     }
 }

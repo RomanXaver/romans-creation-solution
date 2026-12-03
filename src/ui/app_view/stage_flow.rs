@@ -14,17 +14,16 @@ use crate::inbox::{self, InboxItem};
 use crate::model::{Task, TaskId, TaskKind, WorkspaceId};
 use crate::provider::{self, BoardMove};
 use crate::stages::checks::{
-    CheckPlan, CheckResult, docker_running, plan_checks, repo_config_or_default, run_checks,
-    start_docker,
+    CheckPlan, CheckResult, ChecksStatus, check_failures_prompt, docker_running, plan_checks,
+    repo_config_or_default, run_checks, start_docker,
 };
-use crate::stages::drafts::{self, MrDraft};
+use crate::stages::drafts;
 use crate::stages::findings::{self, Finding, Triage};
-use crate::stages::flow::{self, StagePaths, TaskFiles, TurnFollowUp};
+use crate::stages::flow::{self, AutoStep, StagePaths, TaskFiles, TurnFollowUp};
 use crate::stages::workflow::{StageConfig, artifact_path};
 use crate::stages::{IssueRef, MemoryStep, StageKind, StageMove, active_stage, stage_kind};
 use crate::ui::agent_view::ReviewNotes;
 use crate::ui::notify_error;
-use crate::ui::stage_panel::ChecksStatus;
 use crate::ui::state;
 use crate::{paths, store, worktree};
 
@@ -302,7 +301,16 @@ impl AppView {
             .findings()
             .map(<[Finding]>::to_vec)
             .filter(|_| reviewing);
-        self.stage_files.insert(task, files);
+        let last_read = self.stage_files.insert(task, files);
+        if self.pending_auto.take(task) {
+            let at_start = self
+                .stage_start_files
+                .get(&task)
+                .cloned()
+                .or(last_read)
+                .unwrap_or_default();
+            self.run_auto_step(workspace, task, &at_start, window, cx);
+        }
         if let Some(findings) = findings
             && self.add_review_drafts(workspace, task, &findings, cx)
         {
@@ -339,14 +347,77 @@ impl AppView {
             return;
         };
         let workspace = workspace.id;
-        match flow::turn_follow_up(stage_kind(stage), &target.stage_state) {
+        let kind = stage_kind(stage);
+        let follow_up = flow::turn_follow_up(kind, &target.stage_state);
+        let armed = self
+            .thread_status(task, thread, cx)
+            .is_some_and(|status| flow::arms_auto_step(target, &stage.name, &status));
+        if armed && matches!(kind, StageKind::Plan | StageKind::Review) {
+            self.pending_auto.arm(task);
+        }
+        match follow_up {
             TurnFollowUp::RunChecks => {
+                if armed {
+                    self.auto_checks.arm(task);
+                }
                 self.update_task(workspace, task, |task| task.stage_state.checks = None, cx);
                 self.run_checks(workspace, task, window, cx);
             }
             TurnFollowUp::FindMr => self.find_mr(workspace, task, window, cx),
             TurnFollowUp::None => {}
         }
+    }
+
+    fn thread_status(&self, task: TaskId, thread: ThreadId, cx: &App) -> Option<ThreadStatus> {
+        let thread = self.hub_thread(task, thread, cx)?;
+        Some(thread.read(cx).record().status.clone())
+    }
+
+    fn run_auto_step(
+        &mut self,
+        workspace: WorkspaceId,
+        task: TaskId,
+        at_start: &TaskFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, target)) = state::find_task(&self.state, task) else {
+            return;
+        };
+        let none = TaskFiles::default();
+        let files = self.stage_files.get(&task).unwrap_or(&none);
+        match flow::auto_step_since(&self.workflow, target, files, at_start) {
+            AutoStep::Advance => self.move_stage(workspace, task, StageMove::Next, window, cx),
+            AutoStep::SendCheckFailures => self.send_check_failures(workspace, task, window, cx),
+            AutoStep::Wait | AutoStep::Stop => {}
+        }
+    }
+
+    fn send_check_failures(
+        &mut self,
+        workspace: WorkspaceId,
+        task: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(checks) = state::find_task(&self.state, task)
+            .and_then(|(_, target)| target.stage_state.checks.clone())
+        else {
+            return;
+        };
+        let Some(thread) = self.stage_thread_of_kind(task, StageKind::Tdd, cx) else {
+            notify_error("The TDD thread is gone".to_string(), window, cx);
+            return;
+        };
+        if !self.send_to_thread(&thread, check_failures_prompt(&checks), window, cx) {
+            return;
+        }
+        self.update_task(
+            workspace,
+            task,
+            |task| task.stage_state.check_retries += 1,
+            cx,
+        );
     }
 
     pub(super) fn approve_stage(
@@ -369,11 +440,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let findings = self.findings_of(task);
+        let none = TaskFiles::default();
+        let files = self.stage_files.get(&task).unwrap_or(&none);
         let Some(target) = state::task_mut(&mut self.state, workspace, task) else {
             return;
         };
-        if !flow::apply_move(&self.workflow, target, step, findings.as_deref()) {
+        if !flow::apply_move(&self.workflow, target, step, files) {
             return;
         }
         let stage = target.stage.clone().unwrap_or_default();
@@ -384,9 +456,69 @@ impl AppView {
         if let Some(thread) = &thread {
             self.show_stage_thread(task, thread, cx);
         }
-        if flow::starts_after_move(step, thread.is_some()) {
+        if thread.is_none() {
             self.start_stage(workspace, task, window, cx);
         }
+    }
+
+    pub(super) fn go_back_to(
+        &mut self,
+        workspace: WorkspaceId,
+        task: TaskId,
+        stage: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = state::task_mut(&mut self.state, workspace, task) else {
+            return;
+        };
+        if !flow::go_back_to(&self.workflow, target, &stage) {
+            return;
+        }
+        let stale = self
+            .task_paths(task)
+            .map(|paths| flow::stale_files_going_back(&self.workflow, &stage, &paths))
+            .unwrap_or_default();
+        let files = self.stage_files.entry(task).or_default();
+        if !stale.is_empty() {
+            files.findings = None;
+        }
+        self.stage_start_files.insert(task, files.clone());
+        self.stage_changed(task, cx);
+        self.drop_stale_files(task, stale, window, cx);
+        let thread = state::find_task(&self.state, task)
+            .and_then(|(_, target)| self.stage_thread(target, &stage, cx));
+        if let Some(thread) = &thread {
+            self.show_stage_thread(task, thread, cx);
+        }
+    }
+
+    fn drop_stale_files(
+        &mut self,
+        task: TaskId,
+        stale: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removal = cx.background_spawn(async move {
+            stale
+                .iter()
+                .try_for_each(|path| store::remove_if_present(path))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = removal.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Err(err) = result {
+                    notify_error(
+                        format!("Could not reset the review file: {err:#}"),
+                        window,
+                        cx,
+                    );
+                }
+                this.refresh_stage_files(task, window, cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn start_stage(
@@ -580,6 +712,8 @@ impl AppView {
         {
             files.findings = None;
         }
+        let at_start = self.stage_files.get(&task).cloned().unwrap_or_default();
+        self.stage_start_files.insert(task, at_start);
         let (fixes, review_reset) = (start.fixes, start.review_reset);
         self.update_task(
             workspace,
@@ -669,11 +803,21 @@ impl AppView {
                             |task| task.stage_state.checks = Some(results),
                             cx,
                         );
+                        if this.auto_checks.take(task) && this.in_stage(task, StageKind::Tdd) {
+                            let at_start = TaskFiles::default();
+                            this.run_auto_step(workspace, task, &at_start, window, cx);
+                        }
                     }
                 }
             });
         })
         .detach();
+    }
+
+    fn in_stage(&self, task: TaskId, kind: StageKind) -> bool {
+        state::find_task(&self.state, task)
+            .and_then(|(_, target)| active_stage(&self.workflow, target))
+            .is_some_and(|stage| stage_kind(stage) == kind)
     }
 
     pub(super) fn start_docker(
@@ -778,53 +922,6 @@ impl AppView {
         self.triage(workspace, task, finding, Triage::Asked, cx);
     }
 
-    pub(super) fn save_mr_draft(
-        &mut self,
-        task: TaskId,
-        draft: MrDraft,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(paths) = self.task_paths(task) else {
-            return;
-        };
-        self.stage_files.entry(task).or_default().mr_draft = Some(Ok(draft.clone()));
-        let write = cx.background_spawn(async move { store::write_json(&paths.mr_file, &draft) });
-        cx.spawn_in(window, async move |_, cx| {
-            if let Err(err) = write.await {
-                let _ = cx.update(|window, cx| {
-                    notify_error(format!("Could not save the MR draft: {err:#}"), window, cx)
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub(super) fn open_mr(
-        &mut self,
-        workspace: WorkspaceId,
-        task: TaskId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(draft) = self
-            .stage_files
-            .get(&task)
-            .and_then(|files| files.mr_draft().cloned())
-        else {
-            return;
-        };
-        let Some(thread) = self.stage_thread_of_kind(task, StageKind::Mr, cx) else {
-            notify_error("The MR thread is gone".to_string(), window, cx);
-            return;
-        };
-        if !self.send_to_thread(&thread, drafts::open_mr_prompt(&draft), window, cx) {
-            return;
-        }
-        self.show_stage_thread(task, &thread, cx);
-        self.update_task(workspace, task, |task| task.stage_state.mr_sent = true, cx);
-    }
-
     fn find_mr(
         &mut self,
         workspace: WorkspaceId,
@@ -842,14 +939,15 @@ impl AppView {
         let lookup = cx.background_spawn(async move {
             provider::for_repo(&repo_path)?.merge_request_for_branch(&branch)
         });
-        cx.spawn_in(window, async move |this, cx| match lookup.await {
-            Ok(Some(mr)) => {
-                let _ = this.update_in(cx, |this, window, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = lookup.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Some(mr)) if flow::mr_opened(mr.state) => {
                     this.mr_found(workspace, task, mr.number, window, cx)
-                });
-            }
-            Ok(None) => log::info!("no merge request yet for task {task:?}"),
-            Err(err) => log::warn!("could not look up the merge request: {err:#}"),
+                }
+                Ok(_) => log::info!("no open merge request yet for task {task:?}"),
+                Err(err) => log::warn!("could not look up the merge request: {err:#}"),
+            });
         })
         .detach();
     }

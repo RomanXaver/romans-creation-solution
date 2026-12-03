@@ -119,6 +119,13 @@ enum IssueState {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct HeadBranch {
+    head_ref_name: String,
+    is_cross_repository: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StatusValue {
     name: Option<String>,
 }
@@ -706,6 +713,38 @@ pub fn merge_pull_request_args(number: u64) -> Vec<String> {
     ])
 }
 
+pub fn squash_merge_args(number: u64) -> Vec<String> {
+    owned(&["pr", "merge", &number.to_string(), "--squash"])
+}
+
+pub fn head_branch_args(number: u64) -> Vec<String> {
+    owned(&[
+        "pr",
+        "view",
+        &number.to_string(),
+        "--json",
+        "headRefName,isCrossRepository",
+    ])
+}
+
+fn branch_to_delete(head_branch_json: &str) -> Result<Option<String>> {
+    let head: HeadBranch =
+        serde_json::from_str(head_branch_json).context("read the head branch of the PR")?;
+    if head.is_cross_repository {
+        return Ok(None);
+    }
+    Ok(Some(head.head_ref_name))
+}
+
+pub fn delete_remote_branch_args(branch: &str) -> Vec<String> {
+    owned(&[
+        "api",
+        "-X",
+        "DELETE",
+        &format!("repos/{{owner}}/{{repo}}/git/refs/heads/{branch}"),
+    ])
+}
+
 pub fn pr_checks_args(number: u64) -> Vec<String> {
     owned(&["pr", "checks", &number.to_string(), "--json", "bucket"])
 }
@@ -1065,6 +1104,18 @@ impl Provider for GitHub {
             }
             Checks::None | Checks::Passed => self.gh(&merge_pull_request_args(number)).map(drop),
         }
+    }
+
+    fn merge(&self, number: u64) -> Result<()> {
+        let branch = branch_to_delete(&self.gh(&head_branch_args(number))?)?;
+        self.gh(&squash_merge_args(number))?;
+        let Some(branch) = branch else {
+            return Ok(());
+        };
+        if let Err(err) = self.gh(&delete_remote_branch_args(&branch)) {
+            log::warn!("merged #{number} but could not delete its branch: {err:#}");
+        }
+        Ok(())
     }
 }
 
@@ -1807,5 +1858,48 @@ mod tests {
         let result = Ok(r#"[{"bucket":"pass"},{"bucket":"fail"}]"#.to_string());
 
         assert_eq!(checks_from(result).unwrap(), Checks::Failed);
+    }
+
+    #[test]
+    fn squash_merge_args_squash_without_touching_the_local_branch() {
+        assert_eq!(squash_merge_args(7), ["pr", "merge", "7", "--squash"]);
+    }
+
+    #[test]
+    fn head_branch_args_read_the_head_ref_name() {
+        assert_eq!(
+            head_branch_args(7),
+            ["pr", "view", "7", "--json", "headRefName,isCrossRepository"]
+        );
+    }
+
+    #[test]
+    fn the_branch_of_a_same_repo_pr_is_deleted() {
+        let json = r#"{"headRefName":"feat/12-cart","isCrossRepository":false}"#;
+
+        assert_eq!(
+            branch_to_delete(json).unwrap().as_deref(),
+            Some("feat/12-cart")
+        );
+    }
+
+    #[test]
+    fn the_branch_of_a_fork_pr_is_not_deleted() {
+        let json = r#"{"headRefName":"develop","isCrossRepository":true}"#;
+
+        assert_eq!(branch_to_delete(json).unwrap(), None);
+    }
+
+    #[test]
+    fn delete_remote_branch_args_delete_the_ref_through_the_api() {
+        assert_eq!(
+            delete_remote_branch_args("feat/12-cart"),
+            [
+                "api",
+                "-X",
+                "DELETE",
+                "repos/{owner}/{repo}/git/refs/heads/feat/12-cart"
+            ]
+        );
     }
 }

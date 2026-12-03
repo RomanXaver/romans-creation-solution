@@ -31,8 +31,8 @@ use crate::env::task_env;
 use crate::model::{
     AppState, Selection, Task, TaskId, View, WindowGeometry, WorkspaceId, unix_now,
 };
-use crate::stages::checks::CheckRuns;
-use crate::stages::flow::TaskFiles;
+use crate::stages::checks::{CheckRuns, ChecksStatus};
+use crate::stages::flow::{self, PendingAuto, TaskFiles};
 use crate::stages::workflow::{Workflow, default_workflow, load_workflow};
 use crate::stages::{active_stage, diagram};
 use crate::terminal::TerminalPanel;
@@ -45,7 +45,7 @@ use crate::ui::inbox_view::{InboxEvent, InboxView};
 use crate::ui::mr_view::{MergeRequestsView, MrEvent};
 use crate::ui::panes::{self, Pane, PaneSizes};
 use crate::ui::settings_view::{SettingsEvent, SettingsView};
-use crate::ui::stage_panel::{ChecksStatus, StageEvent, StagePanel};
+use crate::ui::stage_panel::{StageEvent, StagePanel};
 use crate::ui::status_bar::UpdateStatus;
 use crate::ui::workflow_view::WorkflowView;
 use crate::ui::{notify_error, sidebar, state, status_bar, task_view};
@@ -79,8 +79,11 @@ pub struct AppView {
     inbox: Option<Entity<InboxView>>,
     workflow: Workflow,
     stage_files: HashMap<TaskId, TaskFiles>,
+    stage_start_files: HashMap<TaskId, TaskFiles>,
     checks_status: HashMap<TaskId, ChecksStatus>,
     check_runs: CheckRuns,
+    pending_auto: PendingAuto,
+    auto_checks: PendingAuto,
     starting: HashSet<TaskId>,
     merged_offered: HashSet<TaskId>,
     review_busy: HashSet<(WorkspaceId, u64)>,
@@ -240,8 +243,11 @@ impl AppView {
             inbox: None,
             workflow,
             stage_files: HashMap::new(),
+            stage_start_files: HashMap::new(),
             checks_status: HashMap::new(),
             check_runs: CheckRuns::default(),
+            pending_auto: PendingAuto::default(),
+            auto_checks: PendingAuto::default(),
             starting: HashSet::new(),
             merged_offered: HashSet::new(),
             review_busy: HashSet::new(),
@@ -378,15 +384,23 @@ impl AppView {
             StageEvent::RerunReview => self.rerun_review(workspace, task, window, cx),
             StageEvent::Move(step) => self.move_stage(workspace, task, step, window, cx),
             StageEvent::StartStage => self.start_stage(workspace, task, window, cx),
-            StageEvent::RunChecks => self.run_checks(workspace, task, window, cx),
+            StageEvent::RunChecks => {
+                self.auto_checks.clear(task);
+                self.update_task(
+                    workspace,
+                    task,
+                    |task| flow::checks_started_by_hand(&mut task.stage_state),
+                    cx,
+                );
+                self.run_checks(workspace, task, window, cx)
+            }
             StageEvent::StartDocker => self.start_docker(task, window, cx),
+            StageEvent::GoBackTo(stage) => self.go_back_to(workspace, task, stage, window, cx),
             StageEvent::Fix(finding) => self.fix_finding(workspace, task, finding, window, cx),
             StageEvent::Skip(finding) => self.skip_finding(workspace, task, finding, cx),
             StageEvent::Ask(finding, question) => {
                 self.ask_finding(workspace, task, finding, question, window, cx)
             }
-            StageEvent::SaveMrDraft(draft) => self.save_mr_draft(task, draft, window, cx),
-            StageEvent::OpenMr => self.open_mr(workspace, task, window, cx),
             StageEvent::AcceptMemory => self.accept_memory(workspace, task, window, cx),
             StageEvent::DropMemory => self.drop_memory(workspace, task, window, cx),
             StageEvent::EditDraft(index, body) => {
@@ -628,8 +642,11 @@ impl AppView {
         self.stage_panels.remove(&task);
         self.workflows.remove(&task);
         self.stage_files.remove(&task);
+        self.stage_start_files.remove(&task);
         self.checks_status.remove(&task);
         self.check_runs.forget(task);
+        self.pending_auto.clear(task);
+        self.auto_checks.clear(task);
         self.gits.remove(&task);
         let editor = self.editors.remove(&task)?;
         editor.update(cx, |editor, cx| editor.shutdown(cx))

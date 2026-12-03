@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::model::TaskId;
+use crate::prompt::untrusted;
 use crate::store;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -26,6 +27,14 @@ pub struct CheckResult {
     pub output: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChecksStatus {
+    #[default]
+    Idle,
+    Running,
+    DockerDown,
+}
+
 const RUFF_CHECKS: [&str; 2] = [
     "uv run --quiet ruff check .",
     "uv run --quiet ruff format --check .",
@@ -39,6 +48,7 @@ const CARGO_CHECKS: [&str; 3] = [
 const NODE_SCRIPTS: [&str; 3] = ["lint", "typecheck", "test"];
 const PYTEST_NO_TESTS: i32 = 5;
 const OUTPUT_LINES: usize = 60;
+const OUTPUT_BYTES: usize = 8192;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 const OUTPUT_DRAIN: Duration = Duration::from_secs(1);
@@ -299,7 +309,12 @@ fn check_passed(command: &str, status: ExitStatus) -> bool {
 
 fn last_lines(output: &str) -> String {
     let lines: Vec<&str> = output.lines().collect();
-    lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n")
+    let kept = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
+    let mut start = kept.len().saturating_sub(OUTPUT_BYTES);
+    while !kept.is_char_boundary(start) {
+        start += 1;
+    }
+    kept[start..].to_string()
 }
 
 pub fn docker_running() -> bool {
@@ -320,6 +335,23 @@ pub fn start_docker() -> Result<()> {
         bail!("open -a Docker failed with {status}");
     }
     Ok(())
+}
+
+pub fn check_failures_prompt(checks: &[CheckResult]) -> String {
+    let failures: Vec<String> = checks
+        .iter()
+        .filter(|check| !check.passed)
+        .map(|check| {
+            untrusted(
+                &format!("the output of `{}`", check.command),
+                &last_lines(&check.output),
+            )
+        })
+        .collect();
+    format!(
+        "These checks failed. Fix the causes, then end your turn so the checks run again.\n\n{}",
+        failures.join("\n")
+    )
 }
 
 #[cfg(test)]
@@ -641,6 +673,17 @@ mod tests {
     }
 
     #[test]
+    fn output_keeps_only_the_last_bytes_of_a_very_long_line() {
+        let line = format!("{}end", "\u{e9}".repeat(OUTPUT_BYTES));
+
+        let kept = last_lines(&line);
+
+        assert!(kept.len() <= OUTPUT_BYTES, "{}", kept.len());
+        assert!(kept.len() >= OUTPUT_BYTES - 1, "{}", kept.len());
+        assert!(kept.ends_with("end"));
+    }
+
+    #[test]
     fn a_command_running_past_the_deadline_fails_as_timed_out() {
         let dir = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
@@ -692,5 +735,40 @@ mod tests {
         );
 
         assert!(results[0].passed);
+    }
+
+    #[test]
+    fn the_check_failures_prompt_names_each_failed_check_with_its_output() {
+        let check = |command: &str, passed: bool, output: &str| CheckResult {
+            command: command.to_string(),
+            passed,
+            output: output.to_string(),
+        };
+
+        let prompt = check_failures_prompt(&[
+            check("cargo fmt --check", true, "fine"),
+            check("cargo test", false, "test a ... FAILED"),
+        ]);
+
+        assert!(prompt.contains("`cargo test`"), "{prompt}");
+        assert!(prompt.contains("test a ... FAILED"), "{prompt}");
+        assert!(!prompt.contains("cargo fmt"), "{prompt}");
+    }
+
+    #[test]
+    fn the_check_failures_prompt_keeps_only_the_last_output_lines() {
+        let output: Vec<String> = (0..OUTPUT_LINES + 5).map(|n| format!("line {n}")).collect();
+
+        let prompt = check_failures_prompt(&[CheckResult {
+            command: "cargo test".to_string(),
+            passed: false,
+            output: output.join("\n"),
+        }]);
+
+        assert!(!prompt.contains("line 4\n"), "{prompt}");
+        assert!(
+            prompt.contains(&format!("line {}", OUTPUT_LINES + 4)),
+            "{prompt}"
+        );
     }
 }

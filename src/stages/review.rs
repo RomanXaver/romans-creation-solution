@@ -86,7 +86,6 @@ pub fn review_context(repo: &str, mr: &MergeRequest, paths: &StagePaths) -> Prom
         plan: None,
         artifact: None,
         review_file: paths.review_file.clone(),
-        mr_file: paths.mr_file.clone(),
         memory_file: paths.memory_file.clone(),
         default_branch: format!("origin/{}", mr.target_branch),
     }
@@ -180,7 +179,6 @@ mod tests {
         StagePaths {
             plan: None,
             review_file: files_dir.join("review.json"),
-            mr_file: files_dir.join("mr.json"),
             memory_file: files_dir.join("memory.md"),
             files_dir,
         }

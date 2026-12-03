@@ -63,14 +63,17 @@ impl WorkflowView {
             panel.workflow(),
             panel.task(),
             panel.threads(),
-            panel.files().findings(),
-            move |event, _, cx| entity.update(cx, |panel, cx| panel.request(event, cx)),
+            panel.files(),
+            panel.checks_status(),
+            move |event, window, cx| {
+                entity.update(cx, |panel, cx| panel.request(event, window, cx))
+            },
         );
         h_flex()
             .px_4()
             .gap_1()
-            .children(controls.start)
-            .child(controls.moves)
+            .child(controls.next)
+            .children(controls.skip)
     }
 }
 
@@ -199,7 +202,7 @@ impl Render for WorkflowView {
             panel.workflow(),
             panel.task(),
             panel.threads(),
-            panel.files().findings(),
+            panel.files(),
         );
         let finished = diagram::finished(panel.task());
         v_flex()

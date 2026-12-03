@@ -8,12 +8,12 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
-use super::{Asking, ChecksStatus, StageEvent, StagePanel};
-use crate::stages::checks::CheckResult;
+use super::{Asking, StageEvent, StagePanel};
+use crate::stages::MemoryStep;
+use crate::stages::checks::{CheckResult, ChecksStatus};
 use crate::stages::findings::{Finding, Severity, Triage};
 use crate::stages::flow;
 use crate::stages::workflow::StageConfig;
-use crate::stages::{MemoryStep, gate_open};
 use crate::ui::muted;
 
 const PLAN_HEIGHT: f32 = 420.;
@@ -55,20 +55,11 @@ impl StagePanel {
         v_flex()
             .gap_2()
             .child(Textarea::new(&self.plan_input).h(px(PLAN_HEIGHT)))
-            .child(
-                Button::new("approve-plan")
-                    .label("Approve")
-                    .small()
-                    .primary()
-                    .on_click(cx.listener(|this, _, window, cx| this.approve(window, cx))),
-            )
             .into_any_element()
     }
 
-    pub(super) fn render_tdd(&self, stage: &StageConfig, cx: &Context<Self>) -> AnyElement {
-        let state = &self.task.stage_state;
-        let running = self.checks_status == ChecksStatus::Running;
-        let checks = match &state.checks {
+    pub(super) fn render_tdd(&self, cx: &Context<Self>) -> AnyElement {
+        let checks = match &self.task.stage_state.checks {
             None => muted("No checks have run yet", cx),
             Some(checks) if checks.is_empty() => muted("No checks found for this repo", cx),
             Some(checks) => v_flex()
@@ -83,41 +74,15 @@ impl StagePanel {
         };
         v_flex()
             .gap_2()
-            .child(
-                Button::new("run-checks")
-                    .label("Run checks")
-                    .small()
-                    .outline()
-                    .loading(running)
-                    .disabled(running)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(StageEvent::RunChecks))),
-            )
             .when(self.checks_status == ChecksStatus::DockerDown, |this| {
                 this.child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(cx.theme().danger)
-                                .child("Docker is not running"),
-                        )
-                        .child(
-                            Button::new("start-docker")
-                                .label("Start Docker")
-                                .xsmall()
-                                .primary()
-                                .on_click(
-                                    cx.listener(|_, _, _, cx| cx.emit(StageEvent::StartDocker)),
-                                ),
-                        ),
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child("Docker is not running"),
                 )
             })
             .child(checks)
-            .when(!gate_open(stage, state, None), |this| {
-                this.child(muted("Next unlocks when all checks pass", cx))
-            })
             .into_any_element()
     }
 
@@ -185,11 +150,11 @@ impl StagePanel {
                     ))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(StageEvent::RerunReview))),
             )
-            .child(self.render_findings(stage, cx))
+            .child(self.render_findings(cx))
             .into_any_element()
     }
 
-    fn render_findings(&self, stage: &StageConfig, cx: &Context<Self>) -> AnyElement {
+    fn render_findings(&self, cx: &Context<Self>) -> AnyElement {
         let findings = match &self.files.findings {
             None => return muted("Waiting for the review\u{2026}", cx),
             Some(Err(error)) => {
@@ -200,7 +165,6 @@ impl StagePanel {
         if findings.is_empty() {
             return muted("No findings", cx);
         }
-        let state = &self.task.stage_state;
         v_flex()
             .gap_2()
             .children(
@@ -209,9 +173,6 @@ impl StagePanel {
                     .enumerate()
                     .map(|(index, finding)| self.render_finding(index, finding, cx)),
             )
-            .when(!gate_open(stage, state, Some(findings)), |this| {
-                this.child(muted("Next unlocks when every finding is triaged", cx))
-            })
             .into_any_element()
     }
 
@@ -286,49 +247,15 @@ impl StagePanel {
     }
 
     pub(super) fn render_mr(&self, cx: &Context<Self>) -> AnyElement {
-        match &self.files.mr_draft {
-            None => return muted("Waiting for the MR draft\u{2026}", cx),
-            Some(Err(error)) => return muted(format!("Could not read the MR draft: {error}"), cx),
-            Some(Ok(_)) => {}
-        }
+        let status = match self.task.stage_state.mr_number {
+            Some(number) => format!("Merge request !{number} is open"),
+            None => "Waiting for the merge request\u{2026}".to_string(),
+        };
         v_flex()
             .gap_2()
-            .child(self.render_mr_inputs(cx))
-            .child(self.render_open_mr(cx))
-            .children(self.mr_status().map(|status| muted(status, cx)))
+            .child(muted(status, cx))
             .children(self.render_memory(cx))
             .into_any_element()
-    }
-
-    fn render_mr_inputs(&self, cx: &Context<Self>) -> impl IntoElement {
-        let inputs = &self.mr_inputs;
-        v_flex()
-            .gap_2()
-            .child(label("Commit message", cx))
-            .child(Textarea::new(&inputs.commit_message))
-            .child(label("Title", cx))
-            .child(Input::new(&inputs.title))
-            .child(label("Description", cx))
-            .child(Textarea::new(&inputs.body))
-    }
-
-    fn render_open_mr(&self, cx: &Context<Self>) -> impl IntoElement {
-        let sent = self.task.stage_state.mr_sent;
-        Button::new("open-mr")
-            .label("Commit & open MR")
-            .small()
-            .primary()
-            .disabled(sent)
-            .on_click(cx.listener(|this, _, _, cx| this.open_mr(cx)))
-    }
-
-    fn mr_status(&self) -> Option<String> {
-        let state = &self.task.stage_state;
-        match (state.mr_sent, state.mr_number) {
-            (_, Some(number)) => Some(format!("Merge request !{number} is open")),
-            (true, None) => Some("Waiting for the merge request\u{2026}".to_string()),
-            (false, None) => None,
-        }
     }
 
     fn render_memory(&self, cx: &Context<Self>) -> Option<AnyElement> {
