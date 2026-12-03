@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use crate::provider::{
     Board, BoardMove, CLOSED_COLUMN, ColumnChange, Comment, CreatedMergeRequest, DiffSide,
     DraftComment, Issue, IssueDetail, Label, MergeRequest, MrState, OPEN_COLUMN, Pipeline,
-    Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago,
-    matching_column, normalize_color, origin, owned, parse_any_listed, parse_created_merge_request,
-    parse_remote, verdict_outcome,
+    Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli,
+    column_change, days_ago, matching_column, normalize_color, origin, owned, parse_any_listed,
+    parse_created_merge_request, parse_remote, verdict_outcome,
 };
 
 const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft conflicts
@@ -484,33 +484,47 @@ pub fn create_issue_args(title: &str, body: &str) -> Vec<String> {
     ])
 }
 
-pub fn move_issue_args(id: u64, to: BoardMove, lists: &BoardLists) -> Option<Vec<String>> {
-    let target = matching_column(&lists.labels, to)?;
+fn update_issue_args(id: u64) -> Vec<String> {
+    owned(&["api", "--method", "PUT", &format!("{PROJECT}/issues/{id}")])
+}
+
+fn list_label_fields(target: Option<&str>, lists: &BoardLists) -> Vec<String> {
+    let mut fields = Vec::new();
+    if let Some(target) = target {
+        fields.extend(owned(&["-f", &format!("add_labels={target}")]));
+    }
     let others: Vec<&str> = lists
         .labels
         .iter()
         .map(String::as_str)
-        .filter(|label| *label != target)
+        .filter(|label| Some(*label) != target)
         .collect();
-    let mut args = owned(&[
-        "api",
-        "--method",
-        "PUT",
-        &format!("{PROJECT}/issues/{id}"),
-        "-f",
-        &format!("add_labels={target}"),
-    ]);
     if !others.is_empty() {
-        args.extend(owned(&[
+        fields.extend(owned(&[
             "-f",
             &format!("remove_labels={}", others.join(",")),
         ]));
     }
+    fields
+}
+
+pub fn move_issue_args(id: u64, to: BoardMove, lists: &BoardLists) -> Option<Vec<String>> {
+    let target = matching_column(&lists.labels, to)?;
+    let mut args = update_issue_args(id);
+    args.extend(list_label_fields(Some(target), lists));
     Some(args)
 }
 
 pub fn move_to_column_args(id: u64, change: &ColumnChange, lists: &BoardLists) -> Vec<String> {
-    todo!()
+    let mut args = update_issue_args(id);
+    if change.close {
+        args.extend(owned(&["-f", "state_event=close"]));
+    }
+    if change.reopen {
+        args.extend(owned(&["-f", "state_event=reopen"]));
+    }
+    args.extend(list_label_fields(change.set.as_deref(), lists));
+    args
 }
 
 pub fn close_merge_request_args(number: u64) -> Vec<String> {
@@ -975,7 +989,9 @@ impl Provider for GitLab {
     }
 
     fn move_to_column(&self, id: u64, from: &str, to: &str) -> Result<()> {
-        todo!()
+        let change = column_change(from == CLOSED_COLUMN, to);
+        self.glab(&move_to_column_args(id, &change, &self.board_lists()?))
+            .map(drop)
     }
 
     fn close_merge_request(&self, number: u64) -> Result<()> {

@@ -503,7 +503,9 @@ impl AppView {
                     this.start_issue_task(workspace, issue.clone(), window, cx)
                 }
                 BoardEvent::NewTask => this.open_new_task(workspace, window, cx),
-                BoardEvent::Move { .. } => {}
+                BoardEvent::Move { issue, to, columns } => {
+                    this.drop_issue(workspace, issue.clone(), to.clone(), columns, window, cx)
+                }
             },
         )
         .detach();

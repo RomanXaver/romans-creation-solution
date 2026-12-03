@@ -98,7 +98,11 @@ impl BoardView {
     }
 
     pub fn place(&mut self, id: u64, column: &str, cx: &mut Context<Self>) {
-        todo!()
+        let Some(issue) = self.board.issues.iter_mut().find(|issue| issue.id == id) else {
+            return;
+        };
+        issue.column = column.to_string();
+        cx.notify();
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -253,6 +257,9 @@ impl BoardView {
                     }),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.open_issue(id, window, cx)))
+            .on_drag(DraggedIssue(issue.clone()), |drag, _, _, cx| {
+                cx.new(|_| drag.clone())
+            })
             .into_any_element()
     }
 
@@ -264,12 +271,21 @@ impl BoardView {
             .filter(|issue| issue.column == column)
             .map(|issue| self.render_card(issue, cx))
             .collect::<Vec<_>>();
+        let to = column.to_string();
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .rounded(cx.theme().radius)
             .bg(cx.theme().secondary)
+            .drag_over::<DraggedIssue>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(cx.listener(move |this, dragged: &DraggedIssue, _, cx| {
+                cx.emit(BoardEvent::Move {
+                    issue: dragged.0.clone(),
+                    to: to.clone(),
+                    columns: this.board.columns.clone(),
+                })
+            }))
             .child(
                 h_flex()
                     .flex_none()
@@ -385,6 +401,25 @@ impl BoardView {
                     .child(self.comment_box.clone()),
             )
             .into_any_element()
+    }
+}
+
+#[derive(Clone)]
+struct DraggedIssue(Issue);
+
+impl Render for DraggedIssue {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w_64()
+            .px_3()
+            .py_1()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .text_sm()
+            .truncate()
+            .child(format!("#{} {}", self.0.id, self.0.title))
     }
 }
 

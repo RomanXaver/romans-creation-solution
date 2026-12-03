@@ -74,7 +74,11 @@ pub fn task_for_branch(state: &AppState, workspace: WorkspaceId, branch: &str) -
 }
 
 pub fn task_for_issue(state: &AppState, workspace: WorkspaceId, id: u64) -> Option<TaskId> {
-    todo!()
+    self::workspace(state, workspace)?
+        .tasks
+        .iter()
+        .find(|t| t.kind == TaskKind::Feature && !t.archived && t.issue == Some(id))
+        .map(|t| t.id)
 }
 
 pub fn issue_for_mr(state: &AppState, workspace: WorkspaceId, mr: &MergeRequest) -> Option<u64> {

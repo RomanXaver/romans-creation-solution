@@ -6,7 +6,7 @@ use gpui_kit::{AppContext as _, Context, Window};
 use super::AppView;
 use crate::agents::hub::TaskAgentStatus;
 use crate::model::{Selection, Task, TaskId, TaskKind, View, WorkspaceId};
-use crate::provider::{self, BoardMove, Issue, MergeRequest, ReviewThread};
+use crate::provider::{self, BoardMove, DropAction, Issue, MergeRequest, ReviewThread};
 use crate::ui::dialogs::{self, TextPrompt};
 use crate::ui::{notify_error, state};
 use crate::{paths, worktree};
@@ -19,12 +19,83 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let branch = provider::issue_branch(issue.id, &issue.title);
-        if let Some(task) = state::task_for_branch(&self.state, workspace, &branch) {
+        if let Some(task) = state::task_for_issue(&self.state, workspace, issue.id) {
             self.select(Selection::Task(workspace, task), window, cx);
             return;
         }
+        let branch = provider::issue_branch(issue.id, &issue.title);
         self.create_feature_task(workspace, issue.title, branch, Some(issue.id), window, cx);
+    }
+
+    pub(super) fn drop_issue(
+        &mut self,
+        workspace: WorkspaceId,
+        issue: Issue,
+        to: String,
+        columns: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, repo)) = self.workspace_repo(workspace) else {
+            return;
+        };
+        let branch = provider::issue_branch(issue.id, &issue.title);
+        let path = worktree::feature_worktree_path(&paths::worktrees_root(), &repo, &branch);
+        if self.worktree_busy.contains(&path) {
+            return;
+        }
+        let has_task = state::task_for_issue(&self.state, workspace, issue.id).is_some();
+        match provider::drop_action(columns, &issue.column, &to, has_task) {
+            DropAction::Stay => {}
+            DropAction::Move | DropAction::CleanUp => self.move_issue_to_column(
+                workspace,
+                issue,
+                to,
+                move |this, window, cx| this.refresh_board(workspace, window, cx),
+                window,
+                cx,
+            ),
+            DropAction::Start => self.move_issue_to_column(
+                workspace,
+                issue.clone(),
+                to,
+                move |this, window, cx| this.start_issue_task(workspace, issue, window, cx),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    fn move_issue_to_column(
+        &mut self,
+        workspace: WorkspaceId,
+        issue: Issue,
+        to: String,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((repo_path, _)) = self.workspace_repo(workspace) else {
+            return;
+        };
+        let (id, from) = (issue.id, issue.column);
+        if let Some(board) = self.boards.get(&workspace) {
+            board.update(cx, |board, cx| board.place(id, &to, cx));
+        }
+        let moving = cx.background_spawn(async move {
+            provider::for_repo(&repo_path)?.move_to_column(id, &from, &to)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = moving.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => then(this, window, cx),
+                Err(err) => {
+                    notify_error(format!("Could not move issue #{id}: {err:#}"), window, cx);
+                    this.refresh_board(workspace, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn create_issue_task(
@@ -75,11 +146,14 @@ impl AppView {
             let result = claim.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => this.refresh_board(workspace, window, cx),
-                Err(err) => notify_error(
-                    format!("Could not assign issue #{id} and move it to in progress: {err:#}"),
-                    window,
-                    cx,
-                ),
+                Err(err) => {
+                    notify_error(
+                        format!("Could not assign issue #{id} and move it to in progress: {err:#}"),
+                        window,
+                        cx,
+                    );
+                    this.refresh_board(workspace, window, cx);
+                }
             });
         })
         .detach();
@@ -389,6 +463,7 @@ impl AppView {
     ) {
         let path = task.worktree.clone();
         if !self.worktree_busy.insert(path.clone()) {
+            self.refresh_board(workspace, window, cx);
             return;
         }
         let creation = cx.background_spawn(async move { create_worktree() });
@@ -403,7 +478,8 @@ impl AppView {
                         then(this, task_id, window, cx);
                     }
                     Err(err) => {
-                        notify_error(format!("Could not create the task: {err:#}"), window, cx)
+                        notify_error(format!("Could not create the task: {err:#}"), window, cx);
+                        this.refresh_board(workspace, window, cx);
                     }
                 }
             });

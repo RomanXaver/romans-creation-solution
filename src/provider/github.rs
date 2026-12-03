@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use crate::provider::{
     Board, BoardMove, CLOSED_COLUMN, Comment, CreatedMergeRequest, DiffSide, DraftComment, Issue,
     IssueDetail, Label, MergeRequest, MrState, NO_STATUS_COLUMN, OPEN_COLUMN, Pipeline, Provider,
-    ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago,
-    matching_column, normalize_color, origin, owned, parse_any_listed, parse_created_merge_request,
-    parse_created_number, parse_remote,
+    ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, column_change,
+    days_ago, matching_column, normalize_color, origin, owned, parse_any_listed,
+    parse_created_merge_request, parse_created_number, parse_remote,
 };
 
 const ISSUE_FRAGMENT: &str = r#"fragment issue on Issue { number title body url state closedAt
@@ -40,7 +40,7 @@ const ISSUE_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int
 const MOVE_TARGET_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     projectsV2(first: 1) { nodes { ...project } }
-    issue(number: $number) { id projectItems(first: 20) { nodes { id project { id } } } } } }"#;
+    issue(number: $number) { id state projectItems(first: 20) { nodes { id project { id } } } } } }"#;
 
 const ADD_ITEM_MUTATION: &str = r#"mutation($project: ID!, $content: ID!) {
   addProjectV2ItemById(input: {projectId: $project, contentId: $content}) { item { id } } }"#;
@@ -48,6 +48,10 @@ const ADD_ITEM_MUTATION: &str = r#"mutation($project: ID!, $content: ID!) {
 const SET_STATUS_MUTATION: &str = r#"mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field,
     value: {singleSelectOptionId: $option}}) { projectV2Item { id } } }"#;
+
+const CLEAR_STATUS_MUTATION: &str = r#"mutation($project: ID!, $item: ID!, $field: ID!) {
+  clearProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field}) {
+    projectV2Item { id } } }"#;
 
 const PULL_REQUESTS_QUERY: &str = r#"query($q: String!, $first: Int!) {
   search(query: $q, type: ISSUE, first: $first) { nodes { ... on PullRequest {
@@ -218,6 +222,7 @@ struct ProjectWithField {
 #[serde(rename_all = "camelCase")]
 struct IssueItems {
     id: String,
+    state: Option<IssueState>,
     project_items: Nodes<ItemNode>,
 }
 
@@ -493,33 +498,22 @@ pub fn parse_issue_detail(json: &str) -> Result<IssueDetail> {
 }
 
 pub fn parse_issue_closed(json: &str) -> Result<bool> {
-    todo!()
-}
-
-pub fn parse_column_target(json: &str, column: Option<&str>) -> Result<Option<MoveTarget>> {
-    todo!()
-}
-
-pub fn parse_move_target(json: &str, to: BoardMove) -> Result<Option<MoveTarget>> {
     let repository: MoveTargetRepository = parse_repository(json)?;
-    let Some(project) = repository.projects_v2.nodes.into_iter().next() else {
-        return Ok(None);
-    };
-    let Some(field) = project.field else {
-        return Ok(None);
-    };
-    let names: Vec<String> = field
-        .options
-        .iter()
-        .map(|option| option.name.clone())
-        .collect();
-    let Some(option) = matching_column(&names, to).and_then(|wanted| {
-        field
-            .options
-            .into_iter()
-            .find(|option| option.name == wanted)
-    }) else {
-        return Ok(None);
+    Ok(repository.issue.state == Some(IssueState::Closed))
+}
+
+fn column_target(repository: MoveTargetRepository, column: Option<&str>) -> Option<MoveTarget> {
+    let project = repository.projects_v2.nodes.into_iter().next()?;
+    let field = project.field?;
+    let option_id = match column {
+        Some(name) => Some(
+            field
+                .options
+                .into_iter()
+                .find(|option| option.name == name)?
+                .id,
+        ),
+        None => None,
     };
     let item_id = repository
         .issue
@@ -528,13 +522,31 @@ pub fn parse_move_target(json: &str, to: BoardMove) -> Result<Option<MoveTarget>
         .into_iter()
         .find(|item| item.project.id == project.id)
         .map(|item| item.id);
-    Ok(Some(MoveTarget {
+    Some(MoveTarget {
         project_id: project.id,
         field_id: field.id,
-        option_id: Some(option.id),
+        option_id,
         issue_id: repository.issue.id,
         item_id,
-    }))
+    })
+}
+
+pub fn parse_column_target(json: &str, column: Option<&str>) -> Result<Option<MoveTarget>> {
+    Ok(column_target(parse_repository(json)?, column))
+}
+
+pub fn parse_move_target(json: &str, to: BoardMove) -> Result<Option<MoveTarget>> {
+    let repository: MoveTargetRepository = parse_repository(json)?;
+    let names: Vec<String> = repository
+        .projects_v2
+        .nodes
+        .first()
+        .map(|project| status_names(project).map(str::to_string).collect())
+        .unwrap_or_default();
+    let Some(wanted) = matching_column(&names, to).map(str::to_string) else {
+        return Ok(None);
+    };
+    Ok(column_target(repository, Some(&wanted)))
 }
 
 fn pipeline(commits: &Nodes<CommitNode>) -> Pipeline {
@@ -780,15 +792,22 @@ pub fn set_status_args(target: &MoveTarget, item_id: &str) -> Vec<String> {
 }
 
 pub fn clear_status_args(target: &MoveTarget, item_id: &str) -> Vec<String> {
-    todo!()
+    graphql_args(
+        CLEAR_STATUS_MUTATION,
+        &[
+            ("project", json!(target.project_id)),
+            ("item", json!(item_id)),
+            ("field", json!(target.field_id)),
+        ],
+    )
 }
 
 pub fn close_issue_args(id: u64) -> Vec<String> {
-    todo!()
+    owned(&["issue", "close", &id.to_string()])
 }
 
 pub fn reopen_issue_args(id: u64) -> Vec<String> {
-    todo!()
+    owned(&["issue", "reopen", &id.to_string()])
 }
 
 pub fn close_merge_request_args(number: u64) -> Vec<String> {
@@ -953,6 +972,25 @@ impl GitHub {
         self.gh(&graphql_args(query, &vars))
     }
 
+    fn move_target_json(&self, id: u64) -> Result<String> {
+        let query = format!("{MOVE_TARGET_QUERY}\n{PROJECT_FRAGMENT}");
+        self.graphql(&query, &[("number", json!(id))])
+    }
+
+    fn set_status(&self, target: &MoveTarget) -> Result<()> {
+        let item_id = match &target.item_id {
+            Some(item_id) => item_id.clone(),
+            None => {
+                let added: Value = parse(&self.gh(&add_item_args(target))?)?;
+                added["addProjectV2ItemById"]["item"]["id"]
+                    .as_str()
+                    .context("gh returned no project item")?
+                    .to_string()
+            }
+        };
+        self.gh(&set_status_args(target, &item_id)).map(drop)
+    }
+
     fn checks(&self, number: u64) -> Result<Checks> {
         checks_from(self.gh(&pr_checks_args(number)))
     }
@@ -1000,26 +1038,14 @@ impl Provider for GitHub {
     }
 
     fn move_issue(&self, id: u64, to: BoardMove) -> Result<()> {
-        let query = format!("{MOVE_TARGET_QUERY}\n{PROJECT_FRAGMENT}");
-        let json = self.graphql(&query, &[("number", json!(id))])?;
-        let Some(target) = parse_move_target(&json, to)? else {
+        let Some(target) = parse_move_target(&self.move_target_json(id)?, to)? else {
             log::info!(
                 "not moving issue #{id}: no linked GitHub Project has a status for {}",
                 to.title()
             );
             return Ok(());
         };
-        let item_id = match &target.item_id {
-            Some(item_id) => item_id.clone(),
-            None => {
-                let added: Value = parse(&self.gh(&add_item_args(&target))?)?;
-                added["addProjectV2ItemById"]["item"]["id"]
-                    .as_str()
-                    .context("gh returned no project item")?
-                    .to_string()
-            }
-        };
-        self.gh(&set_status_args(&target, &item_id)).map(drop)
+        self.set_status(&target)
     }
 
     fn assign_to_me(&self, id: u64) -> Result<()> {
@@ -1119,8 +1145,26 @@ impl Provider for GitHub {
         parse_any_listed(&self.gh(&pull_requests_for_branch_args(source))?)
     }
 
-    fn move_to_column(&self, id: u64, from: &str, to: &str) -> Result<()> {
-        todo!()
+    fn move_to_column(&self, id: u64, _from: &str, to: &str) -> Result<()> {
+        let json = self.move_target_json(id)?;
+        let change = column_change(parse_issue_closed(&json)?, to);
+        if change.close {
+            self.gh(&close_issue_args(id))?;
+        }
+        if change.reopen {
+            self.gh(&reopen_issue_args(id))?;
+        }
+        let Some(target) = parse_column_target(&json, change.set.as_deref())? else {
+            log::info!("not setting a status on issue #{id}: no linked GitHub Project has {to}");
+            return Ok(());
+        };
+        if target.option_id.is_some() {
+            return self.set_status(&target);
+        }
+        let Some(item_id) = &target.item_id else {
+            return Ok(());
+        };
+        self.gh(&clear_status_args(&target, item_id)).map(drop)
     }
 
     fn close_merge_request(&self, number: u64) -> Result<()> {

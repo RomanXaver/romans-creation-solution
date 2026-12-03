@@ -82,7 +82,25 @@ pub enum DropAction {
 }
 
 pub fn drop_action(columns: &[String], from: &str, to: &str, has_task: bool) -> DropAction {
-    todo!()
+    if from == to {
+        return DropAction::Stay;
+    }
+    let Some(in_progress) = matching_column(columns, BoardMove::InProgress) else {
+        return DropAction::Move;
+    };
+    if to == in_progress {
+        return if has_task {
+            DropAction::Move
+        } else {
+            DropAction::Start
+        };
+    }
+    let position = |name: &str| columns.iter().position(|column| column == name);
+    let left_of_in_progress = position(to) < position(in_progress);
+    if has_task && left_of_in_progress {
+        return DropAction::CleanUp;
+    }
+    DropAction::Move
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +111,19 @@ pub struct ColumnChange {
 }
 
 pub fn column_change(closed: bool, to: &str) -> ColumnChange {
-    todo!()
+    if to == CLOSED_COLUMN {
+        return ColumnChange {
+            reopen: false,
+            close: !closed,
+            set: None,
+        };
+    }
+    let set = (to != OPEN_COLUMN && to != NO_STATUS_COLUMN).then(|| to.to_string());
+    ColumnChange {
+        reopen: closed,
+        close: false,
+        set,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
