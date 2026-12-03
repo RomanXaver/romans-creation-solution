@@ -525,8 +525,8 @@ impl AppView {
             &view,
             window,
             move |this, _, event, window, cx| match event {
-                MrEvent::AddressComments { mr, threads } => {
-                    this.address_comments(workspace, mr.clone(), threads.clone(), window, cx)
+                MrEvent::FixComments { mr, prompt } => {
+                    this.fix_comments(workspace, mr.clone(), prompt.clone(), window, cx)
                 }
                 MrEvent::Merged { merged, open } => {
                     this.offer_merged_cleanup(workspace, merged, open, window, cx)

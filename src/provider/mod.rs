@@ -391,16 +391,27 @@ pub fn fill_label_colors(labels: Vec<Label>, known: &[Label]) -> Vec<Label> {
         .collect()
 }
 
-pub fn task_prompt_for_threads(mr: &MergeRequest, threads: &[ReviewThread]) -> String {
+pub fn fix_comments_prompt(
+    mr: &MergeRequest,
+    threads: &[ReviewThread],
+    comments: &[Comment],
+) -> Option<String> {
+    let line_threads: Vec<(&String, &ReviewThread)> = threads
+        .iter()
+        .filter(|thread| !thread.resolved)
+        .filter_map(|thread| thread.path.as_ref().map(|path| (path, thread)))
+        .collect();
+    if line_threads.is_empty() && comments.is_empty() {
+        return None;
+    }
     let mut prompt = format!(
-        "Address the open review comments on !{} \"{}\". Change the code where a comment asks for it.\n",
+        "Fix the review comments on !{} \"{}\". Change the code where a comment still asks for it.\n",
         mr.number, mr.title
     );
-    for (index, thread) in threads.iter().enumerate() {
-        let location = match (&thread.path, thread.line) {
-            (Some(path), Some(line)) => format!("{path}:{line}"),
-            (Some(path), None) => path.clone(),
-            _ => "General comment".to_string(),
+    for (index, (path, thread)) in line_threads.iter().enumerate() {
+        let location = match thread.line {
+            Some(line) => format!("{path}:{line}"),
+            None => path.to_string(),
         };
         prompt.push_str(&format!("\n{}. {location}\n", index + 1));
         for comment in &thread.comments {
@@ -408,15 +419,15 @@ pub fn task_prompt_for_threads(mr: &MergeRequest, threads: &[ReviewThread]) -> S
             prompt.push_str(&untrusted(&label, &comment.body));
         }
     }
-    prompt
-}
-
-pub fn fix_comments_prompt(
-    mr: &MergeRequest,
-    threads: &[ReviewThread],
-    comments: &[Comment],
-) -> Option<String> {
-    todo!()
+    if comments.is_empty() {
+        return Some(prompt);
+    }
+    prompt.push_str("\nGeneral comments:\n");
+    for comment in comments {
+        let label = format!("a comment by {}", comment.author);
+        prompt.push_str(&untrusted(&label, &comment.body));
+    }
+    Some(prompt)
 }
 
 fn is_safe_branch_name(name: &str) -> bool {
@@ -839,35 +850,6 @@ mod tests {
         assert_eq!(
             verdict_outcome(true, Ok(())).unwrap(),
             ReviewOutcome::Posted
-        );
-    }
-
-    #[test]
-    fn the_thread_prompt_lists_each_thread_with_its_location_and_fenced_comments() {
-        let mr = merge_request(12, "feat/12-cart", MrState::Open);
-        let threads = [
-            thread(
-                Some("src/cart.rs"),
-                Some(40),
-                false,
-                vec![comment("bob", "Rename this."), comment("alice", "Why?")],
-            ),
-            thread(None, None, false, vec![comment("carol", "Add a test.")]),
-        ];
-
-        let prompt = task_prompt_for_threads(&mr, &threads);
-
-        assert_eq!(
-            prompt,
-            format!(
-                "Address the open review comments on !12 \"MR 12\". \
-                 Change the code where a comment asks for it.\n\n\
-                 1. src/cart.rs:40\n{}{}\n\
-                 2. General comment\n{}",
-                untrusted("a review comment by bob", "Rename this."),
-                untrusted("a review comment by alice", "Why?"),
-                untrusted("a review comment by carol", "Add a test."),
-            )
         );
     }
 
