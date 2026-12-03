@@ -953,6 +953,10 @@ impl Provider for GitLab {
         parse_conversation(&self.discussions(number)?)
     }
 
+    fn comments_to_fix(&self, number: u64) -> Result<(Vec<ReviewThread>, Vec<Comment>)> {
+        Ok((self.threads(number)?, self.conversation(number)?))
+    }
+
     fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()> {
         self.glab_with_input(&merge_request_note_args(number), &note_input(body))
             .map(drop)

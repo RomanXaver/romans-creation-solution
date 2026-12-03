@@ -42,9 +42,9 @@ pub enum MergeStep {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MrEvent {
-    AddressComments {
+    FixComments {
         mr: MergeRequest,
-        threads: Vec<ReviewThread>,
+        prompt: String,
     },
     Merged {
         merged: Vec<MergeRequest>,
@@ -63,6 +63,7 @@ pub struct MergeRequestsView {
     loading: bool,
     fetched: bool,
     marking_ready: Option<u64>,
+    fixing: Option<u64>,
     merging: Option<u64>,
     error: Option<SharedString>,
     diff: Entity<DiffPane>,
@@ -75,7 +76,7 @@ pub struct MergeRequestsView {
     _cache_task: Task<()>,
     refresh_task: Task<()>,
     detail_task: Task<()>,
-    address_task: Task<()>,
+    fix_task: Task<()>,
     ready_task: Task<()>,
     merge_task: Task<()>,
     comments_task: Task<()>,
@@ -258,6 +259,7 @@ impl MergeRequestsView {
             loading: false,
             fetched: false,
             marking_ready: None,
+            fixing: None,
             merging: None,
             error: None,
             diff,
@@ -270,7 +272,7 @@ impl MergeRequestsView {
             _cache_task: cache_task,
             refresh_task: Task::ready(()),
             detail_task: Task::ready(()),
-            address_task: Task::ready(()),
+            fix_task: Task::ready(()),
             ready_task: Task::ready(()),
             merge_task: Task::ready(()),
             comments_task: Task::ready(()),
@@ -553,39 +555,41 @@ impl MergeRequestsView {
         .detach();
     }
 
-    fn address_comments(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn fix_comments(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mr) = self.find(number).cloned() else {
             return;
         };
+        self.fixing = Some(number);
+        cx.notify();
         let repo = self.repo_path.clone();
-        let load = cx.background_spawn(async move { provider::for_repo(&repo)?.threads(number) });
-        self.address_task = cx.spawn_in(window, async move |this, cx| {
+        let load =
+            cx.background_spawn(async move { provider::for_repo(&repo)?.comments_to_fix(number) });
+        self.fix_task = cx.spawn_in(window, async move |this, cx| {
             let result = load.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let threads = match result {
-                    Ok(threads) => threads,
+                this.fixing = None;
+                cx.notify();
+                let (threads, conversation) = match result {
+                    Ok(comments) => comments,
                     Err(err) => {
                         show_error(
                             &mut this.error,
-                            format!("Could not load the threads of #{number}: {err:#}"),
+                            format!("Could not load the comments of #{number}: {err:#}"),
                             window,
                             cx,
                         );
                         return;
                     }
                 };
-                let threads: Vec<ReviewThread> = threads
-                    .into_iter()
-                    .filter(|thread| !thread.resolved)
-                    .collect();
-                if threads.is_empty() {
+                let Some(prompt) = provider::fix_comments_prompt(&mr, &threads, &conversation)
+                else {
                     window.push_notification(
-                        Notification::info(format!("#{number} has no unresolved threads")),
+                        Notification::info(format!("#{number} has no comments")),
                         cx,
                     );
                     return;
-                }
-                cx.emit(MrEvent::AddressComments { mr, threads });
+                };
+                cx.emit(MrEvent::FixComments { mr, prompt });
             });
         });
     }
@@ -663,7 +667,6 @@ impl MergeRequestsView {
 
     fn render_row(&self, ix: usize, mr: &MergeRequest, cx: &Context<Self>) -> AnyElement {
         let number = mr.number;
-        let can_address = mr.unresolved_threads > 0;
         ListItem::new((LIST_TITLE, ix))
             .px_3()
             .py_1()
@@ -699,23 +702,11 @@ impl MergeRequestsView {
                             .text_color(cx.theme().muted_foreground)
                             .child(mr_summary(mr)),
                     )
-                    .when(can_address, |this| {
-                        this.child(
-                            h_flex().child(
-                                Button::new(("address", number))
-                                    .label("Address comments")
-                                    .small()
-                                    .outline()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.address_comments(number, window, cx)
-                                    })),
-                            ),
-                        )
-                    })
                     .child(
                         h_flex()
                             .gap_2()
                             .child(self.review_button(("review", number), mr, cx))
+                            .child(self.fix_button(("fix", number), number, cx))
                             .when(can_resolve_conflicts(mr), |this| {
                                 this.child(self.resolve_button(("resolve", number), mr, cx))
                             })
@@ -799,6 +790,15 @@ impl MergeRequestsView {
             )
     }
 
+    fn fix_button(&self, id: impl Into<ElementId>, number: u64, cx: &Context<Self>) -> Button {
+        Button::new(id)
+            .label("Fix comments")
+            .small()
+            .outline()
+            .loading(self.fixing == Some(number))
+            .on_click(cx.listener(move |this, _, window, cx| this.fix_comments(number, window, cx)))
+    }
+
     fn ready_button(&self, id: impl Into<ElementId>, number: u64, cx: &Context<Self>) -> Button {
         Button::new(id)
             .label("Mark ready")
@@ -854,6 +854,7 @@ impl MergeRequestsView {
                         this.child(self.resolve_button("resolve-selected", mr, cx))
                     })
                     .child(self.merge_button("merge-selected", mr, cx))
+                    .child(self.fix_button("fix-selected", mr.number, cx))
                     .child(self.review_button("review-selected", mr, cx)),
             )
             .child(
