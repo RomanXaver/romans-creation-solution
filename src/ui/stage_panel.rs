@@ -17,11 +17,11 @@ use crate::agents::thread::{ThreadId, ThreadStatus};
 use crate::model::{Task, TaskKind};
 use crate::provider::ReviewVerdict;
 use crate::stages::checks::ChecksStatus;
-use crate::stages::flow::{self, StageMark, StagePaths, TaskFiles};
-use crate::stages::workflow::Workflow;
+use crate::stages::flow::{self, StageMark, StagePaths, StepAction, TaskFiles};
+use crate::stages::workflow::{StageConfig, Workflow};
 use crate::stages::{StageKind, StageMove, active_stage, stage_kind};
 use crate::theme;
-use crate::ui::notify_error;
+use crate::ui::{muted, notify_error};
 
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 
@@ -33,6 +33,7 @@ pub enum StageEvent {
     StartStage,
     RunChecks,
     StartDocker,
+    GoBackTo(String),
     Fix(String),
     Skip(String),
     Ask(String, String),
@@ -58,6 +59,7 @@ pub struct StagePanel {
     paths: Option<StagePaths>,
     files: TaskFiles,
     checks_status: ChecksStatus,
+    viewing: Option<String>,
     expanded_checks: HashSet<usize>,
     plan_input: Entity<TextareaState>,
     plan_loaded: Option<String>,
@@ -95,6 +97,7 @@ impl StagePanel {
             paths: None,
             files: TaskFiles::default(),
             checks_status: ChecksStatus::Idle,
+            viewing: None,
             expanded_checks: HashSet::new(),
             plan_input,
             plan_loaded: None,
@@ -148,6 +151,14 @@ impl StagePanel {
         cx.notify();
     }
 
+    pub fn view_stage(&mut self, stage: Option<String>, cx: &mut Context<Self>) {
+        if self.viewing == stage {
+            return;
+        }
+        self.viewing = stage;
+        cx.notify();
+    }
+
     pub fn task(&self) -> &Task {
         &self.task
     }
@@ -164,7 +175,15 @@ impl StagePanel {
         &self.files
     }
 
-    pub fn request(&mut self, event: StageEvent, cx: &mut Context<Self>) {
+    pub fn checks_status(&self) -> ChecksStatus {
+        self.checks_status
+    }
+
+    pub fn request(&mut self, event: StageEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event == StageEvent::Approve {
+            self.plan_save = gpui_kit::Task::ready(());
+            self.save_plan(window, cx);
+        }
         cx.emit(event);
     }
 
@@ -195,10 +214,10 @@ impl StagePanel {
         .detach();
     }
 
-    fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.plan_save = gpui_kit::Task::ready(());
-        self.save_plan(window, cx);
-        cx.emit(StageEvent::Approve);
+    fn go_back_to(&mut self, stage: String, cx: &mut Context<Self>) {
+        self.viewing = None;
+        cx.emit(StageEvent::GoBackTo(stage));
+        cx.notify();
     }
 
     fn ask(&mut self, asking: Asking, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,17 +283,24 @@ impl StagePanel {
             }))
     }
 
-    fn render_stage_body(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let stage = active_stage(&self.workflow, &self.task)?;
-        Some(match stage_kind(stage) {
-            StageKind::Plan => self.render_plan(cx),
-            StageKind::Tdd => self.render_tdd(stage, cx),
-            StageKind::Review => self.render_review(stage, cx),
-            StageKind::Mr => self.render_mr(cx),
-        })
+    fn viewed_stage(&self) -> Option<&StageConfig> {
+        let name = self.viewing.as_deref()?;
+        if self.task.stage.as_deref() == Some(name) {
+            return None;
+        }
+        self.workflow.stages.iter().find(|stage| stage.name == name)
     }
 
-    fn render_feature(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_stage_body(&self, stage: &StageConfig, cx: &Context<Self>) -> AnyElement {
+        match stage_kind(stage) {
+            StageKind::Plan => self.render_plan(cx),
+            StageKind::Tdd => self.render_tdd(cx),
+            StageKind::Review => self.render_review(stage, cx),
+            StageKind::Mr => self.render_mr(cx),
+        }
+    }
+
+    fn render_controls(&self, cx: &Context<Self>) -> AnyElement {
         let panel = cx.entity();
         let controls = stage_controls(
             "stage",
@@ -282,14 +308,56 @@ impl StagePanel {
             &self.task,
             &self.threads,
             &self.files,
-            move |event, _, cx| panel.update(cx, |panel, cx| panel.request(event, cx)),
+            self.checks_status,
+            move |event, window, cx| panel.update(cx, |panel, cx| panel.request(event, window, cx)),
         );
+        h_flex()
+            .gap_1()
+            .child(controls.next)
+            .children(controls.skip)
+            .into_any_element()
+    }
+
+    fn render_looking_at(&self, stage: &StageConfig, cx: &Context<Self>) -> AnyElement {
+        let name = stage.name.clone();
+        let position = |name: &str| {
+            self.workflow
+                .stages
+                .iter()
+                .position(|step| step.name == name)
+        };
+        let earlier = matches!(
+            (position(&stage.name), self.task.stage.as_deref().and_then(position)),
+            (Some(viewed), Some(active)) if viewed < active
+        );
+        h_flex()
+            .gap_2()
+            .child(muted(format!("Looking at {}", stage.name), cx))
+            .child(
+                Button::new("go-back-to-stage")
+                    .label("Go back to this step")
+                    .small()
+                    .outline()
+                    .disabled(!earlier)
+                    .on_click(cx.listener(move |this, _, _, cx| this.go_back_to(name.clone(), cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_feature(&self, cx: &Context<Self>) -> AnyElement {
+        let viewed = self.viewed_stage();
+        let header = match viewed {
+            Some(stage) => self.render_looking_at(stage, cx),
+            None => self.render_controls(cx),
+        };
+        let body = viewed
+            .or_else(|| active_stage(&self.workflow, &self.task))
+            .map(|stage| self.render_stage_body(stage, cx));
         v_flex()
             .size_full()
             .gap_3()
             .child(self.render_stage_bar(cx))
-            .child(controls.moves)
-            .children(controls.start)
+            .child(header)
             .child(
                 v_flex()
                     .id("stage-body")
@@ -297,15 +365,15 @@ impl StagePanel {
                     .min_h_0()
                     .gap_2()
                     .overflow_y_scroll()
-                    .children(self.render_stage_body(cx)),
+                    .children(body),
             )
             .into_any_element()
     }
 }
 
 pub struct StageControls {
-    pub moves: AnyElement,
-    pub start: Option<AnyElement>,
+    pub next: AnyElement,
+    pub skip: Option<AnyElement>,
 }
 
 pub fn stage_controls(
@@ -314,34 +382,43 @@ pub fn stage_controls(
     task: &Task,
     threads: &HashMap<ThreadId, ThreadStatus>,
     files: &TaskFiles,
+    checks: ChecksStatus,
     on_event: impl Fn(StageEvent, &mut Window, &mut App) + Clone + 'static,
 ) -> StageControls {
-    let stage = active_stage(workflow, task);
-    let button = |name: &str, label: &'static str, step: StageMove| {
+    let step = flow::next_step(workflow, task, files, threads, checks);
+    let next = {
         let on_event = on_event.clone();
-        Button::new(SharedString::from(format!("{id}-{name}")))
+        Button::new(SharedString::from(format!("{id}-next")))
+            .label(step.label)
+            .small()
+            .primary()
+            .disabled(step.action.is_none())
+            .on_click(move |_, window, cx| {
+                if let Some(action) = step.action {
+                    on_event(step_event(action), window, cx);
+                }
+            })
+            .into_any_element()
+    };
+    let skip = flow::skip_label(workflow, task).map(|label| {
+        Button::new(SharedString::from(format!("{id}-skip")))
             .label(label)
             .xsmall()
             .outline()
-            .disabled(!flow::can_move(step, stage, &task.stage_state, files))
-            .on_click(move |_, window, cx| on_event(StageEvent::Move(step), window, cx))
-    };
-    let moves = h_flex()
-        .gap_1()
-        .child(button("back", "Back", StageMove::Back))
-        .child(button("skip", "Skip", StageMove::Skip))
-        .child(button("next", "Next", StageMove::Next))
-        .into_any_element();
-    let start = flow::stage_to_offer(workflow, task, threads).map(|stage| {
-        let on_event = on_event.clone();
-        Button::new(SharedString::from(format!("{id}-start")))
-            .label(format!("Start {}", stage.name))
-            .small()
-            .primary()
-            .on_click(move |_, window, cx| on_event(StageEvent::StartStage, window, cx))
+            .on_click(move |_, window, cx| on_event(StageEvent::Move(StageMove::Skip), window, cx))
             .into_any_element()
     });
-    StageControls { moves, start }
+    StageControls { next, skip }
+}
+
+fn step_event(action: StepAction) -> StageEvent {
+    match action {
+        StepAction::Start => StageEvent::StartStage,
+        StepAction::Approve => StageEvent::Approve,
+        StepAction::RunChecks => StageEvent::RunChecks,
+        StepAction::StartDocker => StageEvent::StartDocker,
+        StepAction::Next => StageEvent::Move(StageMove::Next),
+    }
 }
 
 impl Render for StagePanel {

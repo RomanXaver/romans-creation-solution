@@ -64,13 +64,16 @@ impl WorkflowView {
             panel.task(),
             panel.threads(),
             panel.files(),
-            move |event, _, cx| entity.update(cx, |panel, cx| panel.request(event, cx)),
+            panel.checks_status(),
+            move |event, window, cx| {
+                entity.update(cx, |panel, cx| panel.request(event, window, cx))
+            },
         );
         h_flex()
             .px_4()
             .gap_1()
-            .children(controls.start)
-            .child(controls.moves)
+            .child(controls.next)
+            .children(controls.skip)
     }
 }
 

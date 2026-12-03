@@ -452,8 +452,31 @@ impl AppView {
         if let Some(thread) = &thread {
             self.show_stage_thread(task, thread, cx);
         }
-        if flow::starts_after_move(step, thread.is_some()) {
+        if thread.is_none() {
             self.start_stage(workspace, task, window, cx);
+        }
+    }
+
+    pub(super) fn go_back_to(
+        &mut self,
+        workspace: WorkspaceId,
+        task: TaskId,
+        stage: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = state::task_mut(&mut self.state, workspace, task) else {
+            return;
+        };
+        if !flow::go_back_to(&self.workflow, target, &stage) {
+            return;
+        }
+        self.stage_changed(task, cx);
+        self.refresh_stage_files(task, window, cx);
+        let thread = state::find_task(&self.state, task)
+            .and_then(|(_, target)| self.stage_thread(target, &stage, cx));
+        if let Some(thread) = &thread {
+            self.show_stage_thread(task, thread, cx);
         }
     }
 

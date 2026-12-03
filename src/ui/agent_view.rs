@@ -25,6 +25,7 @@ use crate::git::Repo;
 use crate::model::{Task, TaskKind};
 use crate::provider::{self, DraftComment};
 use crate::stages::findings::{Finding, line_in_diff};
+use crate::stages::flow;
 use crate::ui::dialogs::open_confirm_dialog;
 use crate::ui::diff_pane::{DiffNote, DiffPane};
 use crate::ui::notify_error;
@@ -188,11 +189,17 @@ impl AgentView {
             return;
         }
         self.active = index;
+        let thread = self.threads[index].read(cx).thread().read(cx).record().id;
+        let stage = flow::stage_to_view(self.stage_panel.read(cx).task(), thread);
+        self.stage_panel
+            .update(cx, |panel, cx| panel.view_stage(stage, cx));
         self.focus_input(window, cx);
         cx.notify();
     }
 
     pub fn show_thread(&mut self, thread: &Entity<AgentThread>, cx: &mut Context<Self>) {
+        self.stage_panel
+            .update(cx, |panel, cx| panel.view_stage(None, cx));
         self.sync_threads(cx);
         if let Some(index) = self
             .threads

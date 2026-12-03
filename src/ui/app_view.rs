@@ -393,6 +393,7 @@ impl AppView {
                 self.run_checks(workspace, task, window, cx)
             }
             StageEvent::StartDocker => self.start_docker(task, window, cx),
+            StageEvent::GoBackTo(stage) => self.go_back_to(workspace, task, stage, window, cx),
             StageEvent::Fix(finding) => self.fix_finding(workspace, task, finding, window, cx),
             StageEvent::Skip(finding) => self.skip_finding(workspace, task, finding, cx),
             StageEvent::Ask(finding, question) => {

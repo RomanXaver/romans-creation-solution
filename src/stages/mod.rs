@@ -54,7 +54,6 @@ pub struct StageState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageMove {
     Next,
-    Back,
     Skip,
 }
 
@@ -115,7 +114,6 @@ pub fn move_stage(workflow: &Workflow, current: Option<&str>, step: StageMove) -
     };
     let target = match step {
         StageMove::Next | StageMove::Skip => index + 1,
-        StageMove::Back => index.saturating_sub(1),
     };
     workflow.stages.get(target).map(|stage| stage.name.clone())
 }
@@ -321,22 +319,6 @@ mod tests {
     #[test]
     fn next_after_the_last_stage_finishes_the_workflow() {
         assert_eq!(moved(Some("MR"), StageMove::Next), None);
-    }
-
-    #[test]
-    fn back_goes_to_the_previous_stage() {
-        assert_eq!(
-            moved(Some("Review"), StageMove::Back).as_deref(),
-            Some("TDD")
-        );
-    }
-
-    #[test]
-    fn back_on_the_first_stage_stays_there() {
-        assert_eq!(
-            moved(Some("Plan"), StageMove::Back).as_deref(),
-            Some("Plan")
-        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::checks::ChecksStatus;
 use super::drafts::{MemoryDraft, read_memory_draft};
 use super::findings::{Finding, Triage, read_findings, relative_to};
-use super::workflow::{StageConfig, Workflow, artifact_path};
+use super::workflow::{Gate, StageConfig, Workflow, artifact_path};
 use super::{
     IssueRef, MAX_CHECK_RETRIES, MemoryStep, PromptContext, REVIEW_FILE_ENV, StageKind, StageMove,
     StageState, StageThread, active_stage, first_prompt, gate_open, move_stage, stage_kind,
@@ -218,7 +218,7 @@ pub fn can_move(
     };
     match step {
         StageMove::Next => gate_open(stage, state, files),
-        StageMove::Back | StageMove::Skip => true,
+        StageMove::Skip => true,
     }
 }
 
@@ -252,10 +252,6 @@ pub fn apply_move(
     }
     task.stage = Some(target);
     true
-}
-
-pub fn starts_after_move(step: StageMove, has_thread: bool) -> bool {
-    step != StageMove::Back && !has_thread
 }
 
 pub fn open_findings(findings: &[Finding], state: &StageState) -> usize {
@@ -428,25 +424,119 @@ fn a_check_failed(state: &StageState) -> bool {
 }
 
 pub fn next_step(
-    _workflow: &Workflow,
-    _task: &Task,
-    _files: &TaskFiles,
-    _threads: &HashMap<ThreadId, ThreadStatus>,
-    _checks: ChecksStatus,
+    workflow: &Workflow,
+    task: &Task,
+    files: &TaskFiles,
+    threads: &HashMap<ThreadId, ThreadStatus>,
+    checks: ChecksStatus,
 ) -> NextStep {
-    todo!()
+    if let Some(stage) = stage_to_offer(workflow, task, threads) {
+        return offered(format!("Start {}", stage.name), StepAction::Start);
+    }
+    let Some(stage) = active_stage(workflow, task) else {
+        return greyed("No stages");
+    };
+    let state = &task.stage_state;
+    let status = thread_for_stage(state, &stage.name, |id| threads.contains_key(&id))
+        .map(|thread| &threads[&thread]);
+    match status {
+        Some(ThreadStatus::Queued | ThreadStatus::Working) => {
+            return greyed(working_label(stage_kind(stage)));
+        }
+        Some(ThreadStatus::WaitingForInput) => return greyed("Waiting for you"),
+        _ => {}
+    }
+    if stage.gate == Gate::ChecksGreen {
+        match checks {
+            ChecksStatus::Running => return greyed("Running checks\u{2026}"),
+            ChecksStatus::DockerDown => return offered("Start Docker", StepAction::StartDocker),
+            ChecksStatus::Idle => {}
+        }
+    }
+    if gate_open(stage, state, files) {
+        return match move_stage(workflow, Some(&stage.name), StageMove::Next) {
+            Some(next) => offered(format!("Start {next}"), StepAction::Next),
+            None => greyed(finished_label(state)),
+        };
+    }
+    match stage.gate {
+        Gate::Approve => offered(format!("Approve {}", stage.name), StepAction::Approve),
+        Gate::ChecksGreen if state.checks.is_none() => offered("Run checks", StepAction::RunChecks),
+        Gate::ChecksGreen => offered("Run checks again", StepAction::RunChecks),
+        Gate::FindingsTriaged => match files.findings() {
+            Some(findings) => greyed(format!(
+                "Decide {} findings",
+                open_findings(findings, state)
+            )),
+            None => greyed("Waiting for the review"),
+        },
+        Gate::PlanWritten => greyed("Waiting for the plan"),
+        Gate::MrOpened => greyed("Waiting for the MR"),
+    }
 }
 
-pub fn go_back_to(_workflow: &Workflow, _task: &mut Task, _stage: &str) -> bool {
-    todo!()
+fn offered(label: impl Into<String>, action: StepAction) -> NextStep {
+    NextStep {
+        label: label.into(),
+        action: Some(action),
+    }
 }
 
-pub fn skip_label(_workflow: &Workflow, _task: &Task) -> Option<String> {
-    todo!()
+fn greyed(label: impl Into<String>) -> NextStep {
+    NextStep {
+        label: label.into(),
+        action: None,
+    }
 }
 
-pub fn stage_to_view(_task: &Task, _thread: ThreadId) -> Option<String> {
-    todo!()
+fn working_label(kind: StageKind) -> &'static str {
+    match kind {
+        StageKind::Plan => "Planning\u{2026}",
+        StageKind::Tdd => "Implementing\u{2026}",
+        StageKind::Review => "Reviewing\u{2026}",
+        StageKind::Mr => "Opening MR\u{2026}",
+    }
+}
+
+fn finished_label(state: &StageState) -> String {
+    match state.mr_number {
+        Some(number) => format!("MR #{number} opened"),
+        None => "Done".to_string(),
+    }
+}
+
+pub fn go_back_to(workflow: &Workflow, task: &mut Task, stage: &str) -> bool {
+    let position = |name: &str| workflow.stages.iter().position(|step| step.name == name);
+    let (Some(target), Some(current)) = (position(stage), task.stage.as_deref().and_then(position))
+    else {
+        return false;
+    };
+    if target >= current {
+        return false;
+    }
+    let undone = &workflow.stages[target..];
+    task.stage_state
+        .approved
+        .retain(|name| undone.iter().all(|step| &step.name != name));
+    let tdd = workflow
+        .stages
+        .iter()
+        .position(|step| stage_kind(step) == StageKind::Tdd);
+    if tdd.is_some_and(|tdd| target <= tdd) {
+        task.stage_state.check_retries = 0;
+    }
+    task.stage = Some(stage.to_string());
+    true
+}
+
+pub fn skip_label(workflow: &Workflow, task: &Task) -> Option<String> {
+    active_stage(workflow, task).map(|stage| format!("Skip {}", stage.name))
+}
+
+pub fn stage_to_view(task: &Task, thread: ThreadId) -> Option<String> {
+    stage_of_thread(&task.stage_state, thread)
+        .filter(|stage| task.stage.as_deref() != Some(*stage))
+        .map(str::to_string)
 }
 
 fn read_or_error<T>(
@@ -881,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn next_needs_an_open_gate_but_back_and_skip_do_not() {
+    fn next_needs_an_open_gate_but_skip_does_not() {
         let tdd = named("TDD");
         let mut state = StageState::default();
 
@@ -889,7 +979,6 @@ mod tests {
 
         assert!(!can_move(StageMove::Next, Some(&tdd), &state, &none));
         assert!(can_move(StageMove::Skip, Some(&tdd), &state, &none));
-        assert!(can_move(StageMove::Back, Some(&tdd), &state, &none));
 
         state.checks = Some(vec![CheckResult {
             command: "cargo test".to_string(),
@@ -906,7 +995,6 @@ mod tests {
         let none = TaskFiles::default();
 
         assert!(!can_move(StageMove::Skip, None, &state, &none));
-        assert!(!can_move(StageMove::Back, None, &state, &none));
     }
 
     #[test]
@@ -980,14 +1068,6 @@ mod tests {
         approve(&workflow, &mut task);
 
         assert_eq!(task.stage_state.approved, ["Plan"]);
-    }
-
-    #[test]
-    fn a_stage_without_a_thread_starts_after_next_or_skip_but_not_after_back() {
-        assert!(starts_after_move(StageMove::Next, false));
-        assert!(starts_after_move(StageMove::Skip, false));
-        assert!(!starts_after_move(StageMove::Back, false));
-        assert!(!starts_after_move(StageMove::Next, true));
     }
 
     #[test]
