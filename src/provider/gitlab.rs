@@ -9,7 +9,8 @@ use crate::provider::{
     Board, BoardMove, CLOSED_COLUMN, Comment, CreatedMergeRequest, DiffSide, DraftComment, Issue,
     IssueDetail, Label, MergeRequest, MrState, OPEN_COLUMN, Pipeline, Provider, ProviderKind,
     RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago, matching_column,
-    normalize_color, origin, owned, parse_created_merge_request, parse_remote, verdict_outcome,
+    normalize_color, origin, owned, parse_any_listed, parse_created_merge_request, parse_remote,
+    verdict_outcome,
 };
 
 const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft conflicts
@@ -544,6 +545,10 @@ pub fn create_merge_request_args(
     ])
 }
 
+pub fn merge_requests_for_branch_args(source: &str) -> Vec<String> {
+    owned(&["mr", "list", "--source-branch", source, "--output", "json"])
+}
+
 pub fn merge_when_ready_args(number: u64) -> Vec<String> {
     owned(&[
         "mr",
@@ -955,6 +960,10 @@ impl Provider for GitLab {
         parse_created_merge_request(
             &self.glab(&create_merge_request_args(source, target, title, body))?,
         )
+    }
+
+    fn has_merge_request(&self, source: &str) -> Result<bool> {
+        parse_any_listed(&self.glab(&merge_requests_for_branch_args(source))?)
     }
 
     fn merge_when_ready(&self, number: u64) -> Result<()> {
@@ -1729,6 +1738,14 @@ mod tests {
                 "--remove-source-branch",
                 "--yes",
             ]
+        );
+    }
+
+    #[test]
+    fn merge_requests_for_branch_args_list_the_source_branch_as_json() {
+        assert_eq!(
+            merge_requests_for_branch_args("rcs/x"),
+            ["mr", "list", "--source-branch", "rcs/x", "--output", "json"]
         );
     }
 
