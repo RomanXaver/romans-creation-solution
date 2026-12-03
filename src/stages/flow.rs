@@ -1480,6 +1480,15 @@ mod tests {
         assert!(facts.reviewer_done);
     }
 
+    #[test]
+    fn task_facts_pass_the_stopped_stage_agent_through() {
+        let facts = task_facts(&task(None), &TaskFiles::default(), false, false, true);
+
+        assert!(facts.stage_agent_stopped);
+        assert!(!facts.waiting_for_permission);
+        assert!(!facts.reviewer_done);
+    }
+
     fn check_result(passed: bool) -> CheckResult {
         CheckResult {
             command: "cargo test".to_string(),
@@ -1534,6 +1543,43 @@ mod tests {
             &workflow,
             &task(Some("Plan")),
             &HashMap::new()
+        ));
+    }
+
+    #[test]
+    fn stage_agent_stopped_reads_only_the_latest_thread_of_the_current_stage() {
+        let workflow = default_workflow();
+        let with_threads = |stage: &str, statuses: [(&str, ThreadStatus); 2]| {
+            let mut task = task(Some(stage));
+            let mut threads = HashMap::new();
+            for (thread_stage, status) in statuses {
+                let thread = ThreadId::new();
+                task.stage_state.threads.push(StageThread {
+                    stage: thread_stage.to_string(),
+                    thread,
+                });
+                threads.insert(thread, status);
+            }
+            stage_agent_stopped(&workflow, &task, &threads)
+        };
+
+        assert!(!with_threads(
+            "Plan",
+            [
+                ("Plan", ThreadStatus::Done),
+                ("Plan", ThreadStatus::Working)
+            ]
+        ));
+        assert!(with_threads(
+            "Plan",
+            [
+                ("Plan", ThreadStatus::Working),
+                ("Plan", ThreadStatus::Done)
+            ]
+        ));
+        assert!(!with_threads(
+            "TDD",
+            [("Plan", ThreadStatus::Done), ("Plan", ThreadStatus::Done)]
         ));
     }
 
