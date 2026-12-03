@@ -1400,6 +1400,9 @@ mod tests {
         fn threads(&self, _: u64) -> Result<Vec<ReviewThread>> {
             unimplemented!()
         }
+        fn comments_to_fix(&self, _: u64) -> Result<(Vec<ReviewThread>, Vec<Comment>)> {
+            unimplemented!()
+        }
         fn mark_ready(&self, _: u64) -> Result<()> {
             unimplemented!()
         }
