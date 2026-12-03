@@ -174,6 +174,15 @@ struct CommentNode {
 }
 
 #[derive(Deserialize)]
+struct ReviewJson {
+    user: Option<Login>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    submitted_at: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct IssueCommentJson {
     user: Option<Login>,
     body: String,
@@ -840,12 +849,37 @@ pub fn parse_conversation(json: &str) -> Result<Vec<Comment>> {
         .collect())
 }
 
+pub fn reviews_args(owner_repo: &str, number: u64) -> Vec<String> {
+    owned(&[
+        "api",
+        "--paginate",
+        &format!("repos/{owner_repo}/pulls/{number}/reviews?per_page={CONVERSATION_PAGE_SIZE}"),
+    ])
+}
+
 pub fn parse_reviews(json: &str) -> Result<Vec<Comment>> {
-    todo!()
+    let mut reviews = Vec::new();
+    for page in serde_json::Deserializer::from_str(json).into_iter::<Vec<ReviewJson>>() {
+        reviews.extend(page.context("read gh output")?);
+    }
+    Ok(reviews
+        .into_iter()
+        .filter_map(|review| {
+            let body = review.body.filter(|body| !body.trim().is_empty())?;
+            Some(Comment {
+                author: login(review.user),
+                body,
+                created_at: review.submitted_at?,
+            })
+        })
+        .collect())
 }
 
 pub fn join_by_time(comments: Vec<Comment>, reviews: Vec<Comment>) -> Vec<Comment> {
-    todo!()
+    let mut joined = comments;
+    joined.extend(reviews);
+    joined.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    joined
 }
 
 pub fn line_comment_args(owner_repo: &str, number: u64) -> Vec<String> {
@@ -1062,7 +1096,10 @@ impl Provider for GitHub {
     }
 
     fn conversation(&self, number: u64) -> Result<Vec<Comment>> {
-        parse_conversation(&self.gh(&conversation_args(&self.owner_repo()?, number))?)
+        let owner_repo = self.owner_repo()?;
+        let comments = parse_conversation(&self.gh(&conversation_args(&owner_repo, number))?)?;
+        let reviews = parse_reviews(&self.gh(&reviews_args(&owner_repo, number))?)?;
+        Ok(join_by_time(comments, reviews))
     }
 
     fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()> {
