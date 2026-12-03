@@ -26,6 +26,11 @@ const BOARD_KEY: &str = "board";
 pub enum BoardEvent {
     StartTask(Issue),
     NewTask,
+    Move {
+        issue: Issue,
+        to: String,
+        columns: Vec<String>,
+    },
 }
 
 pub struct BoardView {
@@ -90,6 +95,10 @@ impl BoardView {
         };
         view.refresh(window, cx);
         view
+    }
+
+    pub fn place(&mut self, id: u64, column: &str, cx: &mut Context<Self>) {
+        todo!()
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {

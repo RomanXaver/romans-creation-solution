@@ -238,7 +238,7 @@ struct MoveTargetRepository {
 pub struct MoveTarget {
     pub project_id: String,
     pub field_id: String,
-    pub option_id: String,
+    pub option_id: Option<String>,
     pub issue_id: String,
     pub item_id: Option<String>,
 }
@@ -492,6 +492,14 @@ pub fn parse_issue_detail(json: &str) -> Result<IssueDetail> {
     })
 }
 
+pub fn parse_issue_closed(json: &str) -> Result<bool> {
+    todo!()
+}
+
+pub fn parse_column_target(json: &str, column: Option<&str>) -> Result<Option<MoveTarget>> {
+    todo!()
+}
+
 pub fn parse_move_target(json: &str, to: BoardMove) -> Result<Option<MoveTarget>> {
     let repository: MoveTargetRepository = parse_repository(json)?;
     let Some(project) = repository.projects_v2.nodes.into_iter().next() else {
@@ -523,7 +531,7 @@ pub fn parse_move_target(json: &str, to: BoardMove) -> Result<Option<MoveTarget>
     Ok(Some(MoveTarget {
         project_id: project.id,
         field_id: field.id,
-        option_id: option.id,
+        option_id: Some(option.id),
         issue_id: repository.issue.id,
         item_id,
     }))
@@ -769,6 +777,22 @@ pub fn set_status_args(target: &MoveTarget, item_id: &str) -> Vec<String> {
             ("option", json!(target.option_id)),
         ],
     )
+}
+
+pub fn clear_status_args(target: &MoveTarget, item_id: &str) -> Vec<String> {
+    todo!()
+}
+
+pub fn close_issue_args(id: u64) -> Vec<String> {
+    todo!()
+}
+
+pub fn reopen_issue_args(id: u64) -> Vec<String> {
+    todo!()
+}
+
+pub fn close_merge_request_args(number: u64) -> Vec<String> {
+    todo!()
 }
 
 pub fn review_args(owner_repo: &str, number: u64) -> Vec<String> {
@@ -1095,6 +1119,18 @@ impl Provider for GitHub {
         parse_any_listed(&self.gh(&pull_requests_for_branch_args(source))?)
     }
 
+    fn move_to_column(&self, id: u64, from: &str, to: &str) -> Result<()> {
+        todo!()
+    }
+
+    fn close_merge_request(&self, number: u64) -> Result<()> {
+        todo!()
+    }
+
+    fn open_merge_request_number(&self, source: &str) -> Result<Option<u64>> {
+        todo!()
+    }
+
     fn merge_when_ready(&self, number: u64) -> Result<()> {
         match self.settled_checks(number)? {
             Checks::Failed => bail!("checks failed"),
@@ -1274,7 +1310,7 @@ mod tests {
             Some(MoveTarget {
                 project_id: "PVT_project1".to_string(),
                 field_id: "PVTSSF_status1".to_string(),
-                option_id: "opt_progress".to_string(),
+                option_id: Some("opt_progress".to_string()),
                 issue_id: "I_issue187".to_string(),
                 item_id: Some("PVTI_item187".to_string()),
             })
@@ -1469,7 +1505,7 @@ mod tests {
         MoveTarget {
             project_id: "P".to_string(),
             field_id: "F".to_string(),
-            option_id: "O".to_string(),
+            option_id: Some("O".to_string()),
             issue_id: "I".to_string(),
             item_id: item_id.map(str::to_string),
         }

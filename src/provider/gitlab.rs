@@ -6,11 +6,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    Board, BoardMove, CLOSED_COLUMN, Comment, CreatedMergeRequest, DiffSide, DraftComment, Issue,
-    IssueDetail, Label, MergeRequest, MrState, OPEN_COLUMN, Pipeline, Provider, ProviderKind,
-    RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago, matching_column,
-    normalize_color, origin, owned, parse_any_listed, parse_created_merge_request, parse_remote,
-    verdict_outcome,
+    Board, BoardMove, CLOSED_COLUMN, ColumnChange, Comment, CreatedMergeRequest, DiffSide,
+    DraftComment, Issue, IssueDetail, Label, MergeRequest, MrState, OPEN_COLUMN, Pipeline,
+    Provider, ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago,
+    matching_column, normalize_color, origin, owned, parse_any_listed, parse_created_merge_request,
+    parse_remote, verdict_outcome,
 };
 
 const MR_FRAGMENT: &str = r#"fragment mr on MergeRequest { iid title description webUrl state draft conflicts
@@ -509,6 +509,14 @@ pub fn move_issue_args(id: u64, to: BoardMove, lists: &BoardLists) -> Option<Vec
     Some(args)
 }
 
+pub fn move_to_column_args(id: u64, change: &ColumnChange, lists: &BoardLists) -> Vec<String> {
+    todo!()
+}
+
+pub fn close_merge_request_args(number: u64) -> Vec<String> {
+    todo!()
+}
+
 pub fn assign_args(id: u64, username: &str) -> Vec<String> {
     owned(&[
         "issue",
@@ -964,6 +972,18 @@ impl Provider for GitLab {
 
     fn has_merge_request(&self, source: &str) -> Result<bool> {
         parse_any_listed(&self.glab(&merge_requests_for_branch_args(source))?)
+    }
+
+    fn move_to_column(&self, id: u64, from: &str, to: &str) -> Result<()> {
+        todo!()
+    }
+
+    fn close_merge_request(&self, number: u64) -> Result<()> {
+        todo!()
+    }
+
+    fn open_merge_request_number(&self, source: &str) -> Result<Option<u64>> {
+        todo!()
     }
 
     fn merge_when_ready(&self, number: u64) -> Result<()> {

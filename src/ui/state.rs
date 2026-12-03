@@ -73,6 +73,10 @@ pub fn task_for_branch(state: &AppState, workspace: WorkspaceId, branch: &str) -
         .map(|t| t.id)
 }
 
+pub fn task_for_issue(state: &AppState, workspace: WorkspaceId, id: u64) -> Option<TaskId> {
+    todo!()
+}
+
 pub fn issue_for_mr(state: &AppState, workspace: WorkspaceId, mr: &MergeRequest) -> Option<u64> {
     task_for_branch(state, workspace, &mr.source_branch)
         .and_then(|task| find_task(state, task)?.1.issue)

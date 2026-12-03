@@ -157,6 +157,10 @@ pub fn stale_file(kind: StageKind, paths: &StagePaths) -> Option<PathBuf> {
     (kind == StageKind::Review).then(|| paths.review_file.clone())
 }
 
+pub fn delete_task_files(paths: &StagePaths) -> anyhow::Result<()> {
+    todo!()
+}
+
 pub fn record_new_thread(
     state: &mut StageState,
     stage: String,

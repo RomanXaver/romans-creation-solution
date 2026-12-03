@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 
 use crate::cleanup::{CleanupItem, CleanupReport};
+use crate::worktree::UnsavedWork;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveChoice {
@@ -195,6 +196,20 @@ pub fn open_delete_dialog(
         cx,
         on_confirm,
     );
+}
+
+pub fn clean_up_lines(unsaved: &Result<UnsavedWork, String>, default_branch: &str) -> Vec<String> {
+    todo!()
+}
+
+pub fn open_clean_up_dialog(
+    task_title: String,
+    lines: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    todo!()
 }
 
 pub fn open_cleanup_dialog(

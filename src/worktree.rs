@@ -26,6 +26,13 @@ pub struct WorktreeInfo {
     pub head: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnsavedWork {
+    pub uncommitted: usize,
+    pub unpushed: usize,
+    pub not_on_default: usize,
+}
+
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let stdout = Repo::new(repo.to_path_buf()).git(args)?;
     Ok(stdout.trim().to_string())
@@ -192,6 +199,14 @@ fn remove(repo: &Path, path: &Path, branch: Option<&str>, flags: &[&str]) -> Res
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
     git(repo, &["branch", "-D", branch])?;
     Ok(())
+}
+
+pub fn unsaved_work(repo: &Path, worktree: &Path) -> Result<UnsavedWork> {
+    todo!()
+}
+
+pub fn delete_remote_branch(repo: &Path, branch: &str) -> Result<()> {
+    todo!()
 }
 
 pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeInfo>> {

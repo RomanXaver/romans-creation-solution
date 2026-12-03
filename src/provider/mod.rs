@@ -73,6 +73,29 @@ pub fn matching_column(columns: &[String], wanted: BoardMove) -> Option<&str> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropAction {
+    Stay,
+    Move,
+    Start,
+    CleanUp,
+}
+
+pub fn drop_action(columns: &[String], from: &str, to: &str, has_task: bool) -> DropAction {
+    todo!()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnChange {
+    pub reopen: bool,
+    pub close: bool,
+    pub set: Option<String>,
+}
+
+pub fn column_change(closed: bool, to: &str) -> ColumnChange {
+    todo!()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Comment {
     pub author: String,
@@ -222,6 +245,9 @@ pub trait Provider: Send + Sync {
     fn merge_when_ready(&self, number: u64) -> Result<()>;
     fn merge(&self, number: u64) -> Result<()>;
     fn has_merge_request(&self, source: &str) -> Result<bool>;
+    fn move_to_column(&self, id: u64, from: &str, to: &str) -> Result<()>;
+    fn close_merge_request(&self, number: u64) -> Result<()>;
+    fn open_merge_request_number(&self, source: &str) -> Result<Option<u64>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
