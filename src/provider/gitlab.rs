@@ -528,7 +528,12 @@ pub fn move_to_column_args(id: u64, change: &ColumnChange, lists: &BoardLists) -
 }
 
 pub fn close_merge_request_args(number: u64) -> Vec<String> {
-    todo!()
+    owned(&["mr", "close", &number.to_string()])
+}
+
+pub fn parse_open_merge_request_number(stdout: &str) -> Result<Option<u64>> {
+    let listed: Vec<Value> = serde_json::from_str(stdout).context("read the merge request list")?;
+    Ok(listed.first().and_then(|entry| entry["iid"].as_u64()))
 }
 
 pub fn assign_args(id: u64, username: &str) -> Vec<String> {
@@ -995,11 +1000,11 @@ impl Provider for GitLab {
     }
 
     fn close_merge_request(&self, number: u64) -> Result<()> {
-        todo!()
+        self.glab(&close_merge_request_args(number)).map(drop)
     }
 
     fn open_merge_request_number(&self, source: &str) -> Result<Option<u64>> {
-        todo!()
+        parse_open_merge_request_number(&self.glab(&merge_requests_for_branch_args(source))?)
     }
 
     fn merge_when_ready(&self, number: u64) -> Result<()> {
@@ -1927,6 +1932,15 @@ mod tests {
                 "--remove-source-branch",
                 "--yes"
             ]
+        );
+    }
+
+    #[test]
+    fn open_merge_request_number_reads_the_listed_mr() {
+        assert_eq!(parse_open_merge_request_number("[]").unwrap(), None);
+        assert_eq!(
+            parse_open_merge_request_number(r#"[{"iid":12}]"#).unwrap(),
+            Some(12)
         );
     }
 }

@@ -811,7 +811,12 @@ pub fn reopen_issue_args(id: u64) -> Vec<String> {
 }
 
 pub fn close_merge_request_args(number: u64) -> Vec<String> {
-    todo!()
+    owned(&["pr", "close", &number.to_string()])
+}
+
+pub fn parse_open_merge_request_number(stdout: &str) -> Result<Option<u64>> {
+    let listed: Vec<Value> = serde_json::from_str(stdout).context("read the merge request list")?;
+    Ok(listed.first().and_then(|entry| entry["number"].as_u64()))
 }
 
 pub fn review_args(owner_repo: &str, number: u64) -> Vec<String> {
@@ -1168,11 +1173,11 @@ impl Provider for GitHub {
     }
 
     fn close_merge_request(&self, number: u64) -> Result<()> {
-        todo!()
+        self.gh(&close_merge_request_args(number)).map(drop)
     }
 
     fn open_merge_request_number(&self, source: &str) -> Result<Option<u64>> {
-        todo!()
+        parse_open_merge_request_number(&self.gh(&pull_requests_for_branch_args(source))?)
     }
 
     fn merge_when_ready(&self, number: u64) -> Result<()> {
@@ -2092,6 +2097,15 @@ mod tests {
                 "DELETE",
                 "repos/{owner}/{repo}/git/refs/heads/feat/12-cart"
             ]
+        );
+    }
+
+    #[test]
+    fn open_merge_request_number_reads_the_listed_mr() {
+        assert_eq!(parse_open_merge_request_number("[]").unwrap(), None);
+        assert_eq!(
+            parse_open_merge_request_number(r#"[{"number":12}]"#).unwrap(),
+            Some(12)
         );
     }
 }
