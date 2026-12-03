@@ -563,7 +563,7 @@ impl MergeRequestsView {
         cx.notify();
         let repo = self.repo_path.clone();
         let load =
-            cx.background_spawn(async move { load_comments(&*provider::for_repo(&repo)?, number) });
+            cx.background_spawn(async move { provider::for_repo(&repo)?.comments_to_fix(number) });
         self.fix_task = cx.spawn_in(window, async move |this, cx| {
             let result = load.await;
             let _ = this.update_in(cx, |this, window, cx| {

@@ -882,6 +882,16 @@ pub fn join_by_time(comments: Vec<Comment>, reviews: Vec<Comment>) -> Vec<Commen
     joined
 }
 
+fn with_reviews(comments: Vec<Comment>, reviews: Result<Vec<Comment>>) -> Vec<Comment> {
+    match reviews {
+        Ok(reviews) => join_by_time(comments, reviews),
+        Err(err) => {
+            log::warn!("could not load the review summaries: {err:#}");
+            comments
+        }
+    }
+}
+
 pub fn line_comment_args(owner_repo: &str, number: u64) -> Vec<String> {
     owned(&[
         "api",
@@ -985,6 +995,14 @@ impl GitHub {
             }
             sleep(CHECKS_INTERVAL);
         }
+    }
+
+    fn issue_comments(&self, number: u64) -> Result<Vec<Comment>> {
+        parse_conversation(&self.gh(&conversation_args(&self.owner_repo()?, number))?)
+    }
+
+    fn reviews(&self, number: u64) -> Result<Vec<Comment>> {
+        parse_reviews(&self.gh(&reviews_args(&self.owner_repo()?, number))?)
     }
 
     fn search(&self, filter: &str, first: u64) -> Result<Vec<MergeRequest>> {
@@ -1096,10 +1114,15 @@ impl Provider for GitHub {
     }
 
     fn conversation(&self, number: u64) -> Result<Vec<Comment>> {
-        let owner_repo = self.owner_repo()?;
-        let comments = parse_conversation(&self.gh(&conversation_args(&owner_repo, number))?)?;
-        let reviews = parse_reviews(&self.gh(&reviews_args(&owner_repo, number))?)?;
-        Ok(join_by_time(comments, reviews))
+        Ok(with_reviews(
+            self.issue_comments(number)?,
+            self.reviews(number),
+        ))
+    }
+
+    fn comments_to_fix(&self, number: u64) -> Result<(Vec<ReviewThread>, Vec<Comment>)> {
+        let comments = join_by_time(self.issue_comments(number)?, self.reviews(number)?);
+        Ok((self.threads(number)?, comments))
     }
 
     fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()> {
@@ -1855,6 +1878,27 @@ mod tests {
     }
 
     #[test]
+    fn reviews_args_list_every_page_of_the_pull_request_reviews() {
+        assert_eq!(
+            reviews_args("acme/shop", 12),
+            [
+                "api",
+                "--paginate",
+                &format!("repos/acme/shop/pulls/12/reviews?per_page={CONVERSATION_PAGE_SIZE}")
+            ]
+        );
+    }
+
+    #[test]
+    fn reviews_drop_bodies_with_only_whitespace() {
+        let json = r#"[
+            {"user":{"login":"bob"},"body":"  \n","submitted_at":"2026-11-01T11:00:00Z","state":"COMMENTED"}
+        ]"#;
+
+        assert!(parse_reviews(json).unwrap().is_empty());
+    }
+
+    #[test]
     fn conversation_puts_review_summaries_in_time_order_with_comments() {
         let at = |author: &str, time: &str| Comment {
             author: author.to_string(),
@@ -1874,6 +1918,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "second", "third"]
         );
+    }
+
+    #[test]
+    fn a_failed_reviews_request_still_returns_the_comments() {
+        let comments = vec![Comment {
+            author: "bob".to_string(),
+            body: "Looks good.".to_string(),
+            created_at: "2026-11-01T10:00:00Z".to_string(),
+        }];
+
+        let joined = with_reviews(comments.clone(), Err(anyhow!("gh failed")));
+
+        assert_eq!(joined, comments);
     }
 
     #[test]

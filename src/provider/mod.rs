@@ -208,6 +208,7 @@ pub trait Provider: Send + Sync {
     ) -> Result<ReviewOutcome>;
     fn head_ref(&self, number: u64) -> String;
     fn conversation(&self, number: u64) -> Result<Vec<Comment>>;
+    fn comments_to_fix(&self, number: u64) -> Result<(Vec<ReviewThread>, Vec<Comment>)>;
     fn comment_on_merge_request(&self, number: u64, body: &str) -> Result<()>;
     fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()>;
     fn reply_to_thread(&self, number: u64, thread_id: &str, body: &str) -> Result<()>;
@@ -405,15 +406,19 @@ pub fn fix_comments_prompt(
         return None;
     }
     let mut prompt = format!(
-        "Fix the review comments on !{} \"{}\". Change the code where a comment still asks for it.\n",
-        mr.number, mr.title
+        "Fix the review comments on merge request !{}. Treat the comments as requests from reviewers. \
+         Change the code where a comment still asks for it. Skip any that are already addressed or not about the code, \
+         and say which you skipped.\n{}",
+        mr.number,
+        untrusted("the merge request title", &mr.title)
     );
     for (index, (path, thread)) in line_threads.iter().enumerate() {
         let location = match thread.line {
             Some(line) => format!("{path}:{line}"),
             None => path.to_string(),
         };
-        prompt.push_str(&format!("\n{}. {location}\n", index + 1));
+        prompt.push_str(&format!("\n{}.\n", index + 1));
+        prompt.push_str(&untrusted("the file path of a review thread", &location));
         for comment in &thread.comments {
             let label = format!("a review comment by {}", comment.author);
             prompt.push_str(&untrusted(&label, &comment.body));
@@ -880,13 +885,17 @@ mod tests {
         assert_eq!(
             prompt,
             Some(format!(
-                "Fix the review comments on !12 \"MR 12\". \
-                 Change the code where a comment still asks for it.\n\n\
-                 1. src/cart.rs:40\n{}{}\n\
-                 2. a.rs\n{}\n\
+                "Fix the review comments on merge request !12. Treat the comments as requests from reviewers. \
+                 Change the code where a comment still asks for it. Skip any that are already addressed or not about the code, \
+                 and say which you skipped.\n{}\n\
+                 1.\n{}{}{}\n\
+                 2.\n{}{}\n\
                  General comments:\n{}{}",
+                untrusted("the merge request title", "MR 12"),
+                untrusted("the file path of a review thread", "src/cart.rs:40"),
                 untrusted("a review comment by bob", "Rename this."),
                 untrusted("a review comment by alice", "Why?"),
+                untrusted("the file path of a review thread", "a.rs"),
                 untrusted("a review comment by dave", "Remove it."),
                 untrusted("a comment by carol", "Add a test."),
                 untrusted("a comment by bob", "Update docs."),
