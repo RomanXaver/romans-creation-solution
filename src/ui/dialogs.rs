@@ -198,8 +198,42 @@ pub fn open_delete_dialog(
     );
 }
 
+const CLEAN_UP_DELETES: [&str; 6] = [
+    "The worktree folder",
+    "The local branch and the remote branch",
+    "The open merge request (it is closed)",
+    "The plan and review files",
+    "The agent sessions",
+    "The task",
+];
+
 pub fn clean_up_lines(unsaved: &Result<UnsavedWork, String>, default_branch: &str) -> Vec<String> {
-    todo!()
+    let mut lines: Vec<String> = CLEAN_UP_DELETES
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+    let Ok(unsaved) = unsaved else {
+        lines.push("Could not check for unsaved work".to_string());
+        return lines;
+    };
+    let warnings = [
+        (
+            unsaved.uncommitted,
+            "Changed files not committed".to_string(),
+        ),
+        (unsaved.unpushed, "Commits not pushed".to_string()),
+        (
+            unsaved.not_on_default,
+            format!("Commits not on {default_branch}"),
+        ),
+    ];
+    lines.extend(
+        warnings
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("Warning: {label}: {count}")),
+    );
+    lines
 }
 
 pub fn open_clean_up_dialog(
@@ -209,7 +243,26 @@ pub fn open_clean_up_dialog(
     cx: &mut App,
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
 ) {
-    todo!()
+    let on_confirm = Rc::new(on_confirm);
+    window.open_dialog(cx, move |dialog, _, _| {
+        let on_confirm = on_confirm.clone();
+        dialog
+            .title(format!("Move \u{201c}{task_title}\u{201d} back to Open?"))
+            .w(px(520.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child("This deletes for good:")
+                    .children(lines.iter().map(|line| div().text_sm().child(line.clone()))),
+            )
+            .footer(cancel_ok_footer(
+                Button::new("clean-up").label("Delete and move").danger(),
+            ))
+            .on_ok(move |_, window, cx| {
+                on_confirm(window, cx);
+                true
+            })
+    });
 }
 
 pub fn open_cleanup_dialog(

@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 use super::checks::ChecksStatus;
 use super::drafts::{MemoryDraft, read_memory_draft};
 use super::findings::{Finding, Triage, read_findings, relative_to};
@@ -10,11 +12,12 @@ use super::{
     StageState, StageThread, active_stage, first_prompt, gate_open, move_stage, stage_kind,
     task_files_dir,
 };
+
 use crate::agents::thread::{ThreadId, ThreadOptions, ThreadStatus};
 use crate::inbox::TaskFacts;
 use crate::model::{Task, TaskId, TaskKind};
 use crate::provider::{self, MrState};
-use crate::worktree;
+use crate::{store, worktree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageMark {
@@ -158,7 +161,16 @@ pub fn stale_file(kind: StageKind, paths: &StagePaths) -> Option<PathBuf> {
 }
 
 pub fn delete_task_files(paths: &StagePaths) -> anyhow::Result<()> {
-    todo!()
+    if let Some(plan) = &paths.plan {
+        store::remove_if_present(plan)?;
+    }
+    store::remove_if_present(&paths.review_file)?;
+    match std::fs::remove_dir_all(&paths.files_dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("delete {}", paths.files_dir.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn record_new_thread(

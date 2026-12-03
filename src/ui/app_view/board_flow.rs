@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::Result;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
@@ -7,9 +9,28 @@ use super::AppView;
 use crate::agents::hub::TaskAgentStatus;
 use crate::model::{Selection, Task, TaskId, TaskKind, View, WorkspaceId};
 use crate::provider::{self, BoardMove, DropAction, Issue, MergeRequest, ReviewThread};
+use crate::stages::flow::{self, StagePaths};
 use crate::ui::dialogs::{self, TextPrompt};
 use crate::ui::{notify_error, state};
 use crate::{paths, worktree};
+
+#[derive(Clone)]
+struct CleanUp {
+    task: TaskId,
+    branch: Option<String>,
+    paths: StagePaths,
+}
+
+fn remove_remote_work(repo: &Path, branch: Option<&str>) -> Result<()> {
+    let Some(branch) = branch else {
+        return Ok(());
+    };
+    let provider = provider::for_repo(repo)?;
+    if let Some(number) = provider.open_merge_request_number(branch)? {
+        provider.close_merge_request(number)?;
+    }
+    worktree::delete_remote_branch(repo, branch)
+}
 
 impl AppView {
     pub(super) fn start_issue_task(
@@ -47,7 +68,8 @@ impl AppView {
         let has_task = state::task_for_issue(&self.state, workspace, issue.id).is_some();
         match provider::drop_action(columns, &issue.column, &to, has_task) {
             DropAction::Stay => {}
-            DropAction::Move | DropAction::CleanUp => self.move_issue_to_column(
+            DropAction::CleanUp => self.open_clean_up(workspace, issue, to, window, cx),
+            DropAction::Move => self.move_issue_to_column(
                 workspace,
                 issue,
                 to,
@@ -64,6 +86,120 @@ impl AppView {
                 cx,
             ),
         }
+    }
+
+    fn open_clean_up(
+        &mut self,
+        workspace: WorkspaceId,
+        issue: Issue,
+        to: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = state::task_for_issue(&self.state, workspace, issue.id) else {
+            return;
+        };
+        let Some(paths) = self.task_paths(task) else {
+            return;
+        };
+        let Some((repo_path, target)) = state::find_task(&self.state, task)
+            .map(|(workspace, target)| (workspace.repo_path.clone(), target))
+        else {
+            return;
+        };
+        let (title, worktree_path) = (target.title.clone(), target.worktree.clone());
+        let clean_up = CleanUp {
+            task,
+            branch: target.branch.clone(),
+            paths,
+        };
+        let check = cx.background_spawn(async move {
+            let unsaved = worktree::unsaved_work(&repo_path, &worktree_path)
+                .map_err(|err| format!("{err:#}"));
+            dialogs::clean_up_lines(&unsaved, &worktree::default_branch(&repo_path))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let lines = check.await;
+            let _ = this.update_in(cx, |_, window, cx| {
+                let view = cx.entity();
+                dialogs::open_clean_up_dialog(title, lines, window, cx, move |window, cx| {
+                    let (issue, to, clean_up) = (issue.clone(), to.clone(), clean_up.clone());
+                    view.update(cx, |this, cx| {
+                        this.clean_up_issue(workspace, issue, to, clean_up, window, cx)
+                    });
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn clean_up_issue(
+        &mut self,
+        workspace: WorkspaceId,
+        issue: Issue,
+        to: String,
+        clean_up: CleanUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((repo_path, _)) = self.workspace_repo(workspace) else {
+            return;
+        };
+        let id = issue.id;
+        if let Some(board) = self.boards.get(&workspace) {
+            board.update(cx, |board, cx| board.place(id, &to, cx));
+        }
+        let branch = clean_up.branch.clone();
+        let removal =
+            cx.background_spawn(async move { remove_remote_work(&repo_path, branch.as_deref()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = removal.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => this.move_issue_to_column(
+                    workspace,
+                    issue,
+                    to,
+                    move |this, window, cx| this.delete_cleaned_up(workspace, clean_up, window, cx),
+                    window,
+                    cx,
+                ),
+                Err(err) => {
+                    notify_error(
+                        format!("Could not clean up issue #{id}: {err:#}"),
+                        window,
+                        cx,
+                    );
+                    this.refresh_board(workspace, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn delete_cleaned_up(
+        &mut self,
+        workspace: WorkspaceId,
+        clean_up: CleanUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = clean_up.paths;
+        self.delete(
+            workspace,
+            clean_up.task,
+            window,
+            cx,
+            move |this, window, cx| {
+                if let Err(err) = flow::delete_task_files(&paths) {
+                    notify_error(
+                        format!("Could not delete the task files: {err:#}"),
+                        window,
+                        cx,
+                    );
+                }
+                this.refresh_board(workspace, window, cx);
+            },
+        );
     }
 
     fn move_issue_to_column(

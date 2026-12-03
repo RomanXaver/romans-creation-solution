@@ -202,11 +202,27 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
 }
 
 pub fn unsaved_work(repo: &Path, worktree: &Path) -> Result<UnsavedWork> {
-    todo!()
+    let work = Repo::new(worktree.to_path_buf());
+    let unpushed = git(
+        worktree,
+        &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"],
+    )?;
+    let default = format!("origin/{}..HEAD", default_branch(repo));
+    Ok(UnsavedWork {
+        uncommitted: work.status()?.len(),
+        unpushed: unpushed.parse().context("count unpushed commits")?,
+        not_on_default: work.count(&default)?,
+    })
 }
 
 pub fn delete_remote_branch(repo: &Path, branch: &str) -> Result<()> {
-    todo!()
+    check_branch_name(branch)?;
+    let head = format!("refs/heads/{branch}");
+    if git(repo, &["ls-remote", "--heads", "origin", &head])?.is_empty() {
+        return Ok(());
+    }
+    git(repo, &["push", "origin", "--delete", branch])?;
+    Ok(())
 }
 
 pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeInfo>> {

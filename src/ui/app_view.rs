@@ -838,16 +838,19 @@ impl AppView {
         };
         let view = cx.entity();
         dialogs::open_delete_dialog(target.title.clone(), window, cx, move |window, cx| {
-            view.update(cx, |this, cx| this.delete(workspace, task, window, cx));
+            view.update(cx, |this, cx| {
+                this.delete(workspace, task, window, cx, |_, _, _| {})
+            });
         });
     }
 
-    fn delete(
+    pub(super) fn delete(
         &mut self,
         workspace: WorkspaceId,
         task: TaskId,
         window: &mut Window,
         cx: &mut Context<Self>,
+        on_deleted: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         self.remove_task_files(
             task,
@@ -872,6 +875,7 @@ impl AppView {
                 .detach();
                 state::delete_task(&mut this.state, workspace, task);
                 this.changed(window, cx);
+                on_deleted(this, window, cx);
             },
         );
     }
