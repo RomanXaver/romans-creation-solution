@@ -13,11 +13,13 @@ use crate::store::{read_optional, write_atomic};
 
 pub use links::{Link, LinkState, check_link, fix_link, load_links};
 pub use memory::{MemoryHit, search_memory};
-pub use publish::{Change, Published, is_merged, publish, push_change};
+pub use publish::{
+    Change, Published, SkillAction, is_merged, publish, push_change, rules_change, skill_change,
+};
 pub use skills::{Skill, create_skill, delete_skill, list_skills, write_skill};
 pub use sync::{SyncReport, pull, sync};
 
-const RULES_FILE: &str = "AGENTS.md";
+pub const RULES_FILE: &str = "AGENTS.md";
 
 static LOCK: Mutex<()> = Mutex::new(());
 

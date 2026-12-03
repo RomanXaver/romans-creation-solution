@@ -641,6 +641,14 @@ pub fn parse_checks(stdout: &str) -> Result<Checks> {
     Ok(Checks::Passed)
 }
 
+fn checks_from(result: Result<String>) -> Result<Checks> {
+    match result {
+        Ok(stdout) => parse_checks(&stdout),
+        Err(error) if error.to_string().contains(NO_CHECKS) => Ok(Checks::None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn with_scope_hint(error: anyhow::Error) -> anyhow::Error {
     if !error.to_string().contains("scope") {
         return error;
@@ -877,11 +885,7 @@ impl GitHub {
     }
 
     fn checks(&self, number: u64) -> Result<Checks> {
-        match self.gh(&pr_checks_args(number)) {
-            Ok(stdout) => parse_checks(&stdout),
-            Err(error) if error.to_string().contains(NO_CHECKS) => Ok(Checks::None),
-            Err(error) => Err(error),
-        }
+        checks_from(self.gh(&pr_checks_args(number)))
     }
 
     fn settled_checks(&self, number: u64) -> Result<Checks> {
@@ -1760,5 +1764,28 @@ mod tests {
             parse_checks(r#"[{"bucket":"cancel"},{"bucket":"pass"}]"#).unwrap(),
             Checks::Failed
         );
+    }
+
+    #[test]
+    fn a_gh_error_without_checks_reported_is_no_checks() {
+        let result = Err(anyhow!(
+            "gh failed: no checks reported on the 'rcs/x' branch"
+        ));
+
+        assert_eq!(checks_from(result).unwrap(), Checks::None);
+    }
+
+    #[test]
+    fn any_other_gh_error_stays_an_error() {
+        let result = Err(anyhow!("gh failed: not logged in"));
+
+        assert!(checks_from(result).is_err());
+    }
+
+    #[test]
+    fn checks_output_with_a_failure_is_failed() {
+        let result = Ok(r#"[{"bucket":"pass"},{"bucket":"fail"}]"#.to_string());
+
+        assert_eq!(checks_from(result).unwrap(), Checks::Failed);
     }
 }
