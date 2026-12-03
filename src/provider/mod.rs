@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::git::Repo;
@@ -212,6 +212,40 @@ pub trait Provider: Send + Sync {
     fn comment_on_line(&self, number: u64, comment: &DraftComment) -> Result<()>;
     fn reply_to_thread(&self, number: u64, thread_id: &str, body: &str) -> Result<()>;
     fn comment_on_issue(&self, id: u64, body: &str) -> Result<()>;
+    fn create_merge_request(
+        &self,
+        source: &str,
+        target: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<CreatedMergeRequest>;
+    fn merge_when_ready(&self, number: u64) -> Result<()>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedMergeRequest {
+    pub number: u64,
+    pub url: String,
+}
+
+pub(crate) fn parse_created_number(stdout: &str) -> Result<u64> {
+    Ok(parse_created_merge_request(stdout)?.number)
+}
+
+pub(crate) fn parse_created_merge_request(stdout: &str) -> Result<CreatedMergeRequest> {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with("http"))
+        .find_map(|url| {
+            let number = url.rsplit('/').next()?.parse().ok()?;
+            Some(CreatedMergeRequest {
+                number,
+                url: url.to_string(),
+            })
+        })
+        .with_context(|| format!("no link to the created item in: {}", stdout.trim()))
 }
 
 pub(crate) const RECENT_DAYS: u64 = 14;
@@ -886,5 +920,28 @@ mod tests {
         assert_eq!(closing_issue("Related to #12"), None);
         assert_eq!(closing_issue("Closes other/repo#12"), None);
         assert_eq!(closing_issue("Closes #"), None);
+    }
+
+    #[test]
+    fn created_number_is_read_from_the_link() {
+        assert_eq!(
+            parse_created_number("https://github.com/o/r/pull/12\n").unwrap(),
+            12
+        );
+        assert_eq!(
+            parse_created_number(
+                "\nCreating merge request for rcs/x into main in o/r\n\n!7 Title (rcs/x)\n https://gitlab.com/o/r/-/merge_requests/7\n\n"
+            )
+            .unwrap(),
+            7
+        );
+        assert_eq!(
+            parse_created_number(
+                "Creating issue in acme/shop\n\nhttps://github.com/acme/shop/issues/42\n"
+            )
+            .unwrap(),
+            42
+        );
+        assert!(parse_created_number("done\n").is_err());
     }
 }

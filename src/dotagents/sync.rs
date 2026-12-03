@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
+use super::lock;
 use crate::git::Repo;
-use crate::git::parse::FileStatus;
+use crate::git::parse::{Change, FileStatus};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -17,12 +19,9 @@ const MEMORY_COMMIT: &str = "chore(memory): sync from rcs";
 const CONFLICT: &str = "local changes conflict with the pulled changes; resolve in ~/.agents";
 
 pub fn sync(agents_dir: &Path) -> Result<SyncReport> {
+    let _lock = lock();
     let repo = Repo::new(agents_dir.to_path_buf());
-    repo.git(&["fetch", "-q"])?;
-    let pulled = repo.count("HEAD..@{u}")?;
-    if pulled > 0 {
-        rebase_onto_upstream(&repo)?;
-    }
+    let pulled = pull_upstream(&repo)?;
     if has_unmerged(&repo)? {
         bail!(CONFLICT);
     }
@@ -36,6 +35,55 @@ pub fn sync(agents_dir: &Path) -> Result<SyncReport> {
         committed,
         pushed,
     })
+}
+
+pub fn pull(agents_dir: &Path) -> Result<usize> {
+    let _lock = lock();
+    pull_upstream(&Repo::new(agents_dir.to_path_buf()))
+}
+
+pub(super) fn pull_upstream(repo: &Repo) -> Result<usize> {
+    repo.git(&["fetch", "-q"])?;
+    let pulled = repo.count("HEAD..@{u}")?;
+    if pulled > 0 {
+        remove_untracked_matching_upstream(repo)?;
+        rebase_onto_upstream(repo)?;
+    }
+    Ok(pulled)
+}
+
+fn remove_untracked_matching_upstream(repo: &Repo) -> Result<()> {
+    let untracked: Vec<String> = repo
+        .status()?
+        .into_iter()
+        .filter(|file| file.unstaged == Change::Untracked)
+        .map(|file| file.path)
+        .collect();
+    if untracked.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<&str> = untracked.iter().map(String::as_str).collect();
+    let upstream = upstream_blobs(repo, &paths)?;
+    let local = repo.git(&[&["hash-object", "--"][..], &paths].concat())?;
+    for (path, blob) in paths.iter().zip(local.lines()) {
+        if upstream.get(*path).is_some_and(|theirs| theirs == blob) {
+            let file = repo.worktree.join(path);
+            std::fs::remove_file(&file).with_context(|| format!("delete {}", file.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn upstream_blobs(repo: &Repo, paths: &[&str]) -> Result<HashMap<String, String>> {
+    let listing = repo.git(&[&["ls-tree", "-r", "-z", "@{u}", "--"][..], paths].concat())?;
+    Ok(listing
+        .split('\0')
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            let blob = meta.split(' ').nth(2)?;
+            Some((path.to_string(), blob.to_string()))
+        })
+        .collect())
 }
 
 fn rebase_onto_upstream(repo: &Repo) -> Result<()> {
@@ -210,5 +258,35 @@ mod tests {
         assert!(error.to_string().contains("could not apply"), "{error}");
         assert!(!r.clone.join(".git/rebase-merge").exists());
         assert_eq!(r.clone_status(), "");
+    }
+
+    #[test]
+    fn a_new_untracked_skill_does_not_block_the_pull_after_merge() {
+        let r = remote();
+        r.write("skills/new/SKILL.md", "new skill\n");
+        r.push_commit("skills/new/SKILL.md", "new skill\n");
+
+        let pulled = pull(&r.clone).unwrap();
+
+        assert_eq!(pulled, 1);
+        assert_eq!(
+            std::fs::read_to_string(r.clone.join("skills/new/SKILL.md")).unwrap(),
+            "new skill\n"
+        );
+        assert_eq!(r.clone_status(), "");
+    }
+
+    #[test]
+    fn an_untracked_file_that_differs_from_main_is_kept() {
+        let r = remote();
+        r.write("skills/new/SKILL.md", "mine\n");
+        r.push_commit("skills/new/SKILL.md", "theirs\n");
+
+        pull(&r.clone).unwrap_err();
+
+        assert_eq!(
+            std::fs::read_to_string(r.clone.join("skills/new/SKILL.md")).unwrap(),
+            "mine\n"
+        );
     }
 }

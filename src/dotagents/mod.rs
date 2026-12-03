@@ -1,9 +1,11 @@
 mod links;
 mod memory;
+mod publish;
 mod skills;
 mod sync;
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::Result;
 
@@ -11,10 +13,19 @@ use crate::store::{read_optional, write_atomic};
 
 pub use links::{Link, LinkState, check_link, fix_link, load_links};
 pub use memory::{MemoryHit, search_memory};
-pub use skills::{Skill, list_skills, write_skill};
-pub use sync::{SyncReport, sync};
+pub use publish::{
+    Change, Published, SkillAction, is_merged, publish, push_change, rules_change, skill_change,
+};
+pub use skills::{Skill, create_skill, delete_skill, list_skills, write_skill};
+pub use sync::{SyncReport, pull, sync};
 
-const RULES_FILE: &str = "AGENTS.md";
+pub const RULES_FILE: &str = "AGENTS.md";
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn read_rules(agents_dir: &Path) -> Result<String> {
     Ok(read_optional(&agents_dir.join(RULES_FILE))?.unwrap_or_default())

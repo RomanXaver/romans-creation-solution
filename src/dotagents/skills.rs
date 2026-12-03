@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::frontmatter;
 use crate::files::file_name;
 use crate::store::{read_dir_optional, read_optional, write_atomic};
+
+const SKILLS: &str = "skills";
+const SKILL_FILE: &str = "SKILL.md";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -14,7 +17,7 @@ pub struct Skill {
 }
 
 pub fn list_skills(agents_dir: &Path) -> Result<Vec<Skill>> {
-    let dir = agents_dir.join("skills");
+    let dir = agents_dir.join(SKILLS);
     let Some(entries) = read_dir_optional(&dir)? else {
         return Ok(Vec::new());
     };
@@ -26,7 +29,7 @@ pub fn list_skills(agents_dir: &Path) -> Result<Vec<Skill>> {
         if !folder.is_dir() {
             continue;
         }
-        let path = folder.join("SKILL.md");
+        let path = folder.join(SKILL_FILE);
         let Some(text) = read_optional(&path)? else {
             continue;
         };
@@ -43,6 +46,39 @@ pub fn list_skills(agents_dir: &Path) -> Result<Vec<Skill>> {
 
 pub fn write_skill(path: &Path, text: &str) -> Result<()> {
     write_atomic(path, text.as_bytes())
+}
+
+pub fn create_skill(agents_dir: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(
+        is_skill_name(name),
+        "a skill name uses only a-z, 0-9 and '-', and does not start or end with '-': {name:?}"
+    );
+    let folder = agents_dir.join(SKILLS).join(name);
+    if folder.exists() {
+        bail!("a skill named {name} already exists");
+    }
+    let path = folder.join(SKILL_FILE);
+    write_atomic(
+        &path,
+        format!("---\nname: {name}\ndescription: \n---\n\n# {name}\n").as_bytes(),
+    )?;
+    Ok(path)
+}
+
+pub fn delete_skill(skill_md: &Path) -> Result<()> {
+    let folder = skill_md
+        .parent()
+        .with_context(|| format!("{} has no skill folder", skill_md.display()))?;
+    std::fs::remove_dir_all(folder).with_context(|| format!("delete {}", folder.display()))
+}
+
+fn is_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 #[cfg(test)]
@@ -145,5 +181,71 @@ mod tests {
                 path,
             }]
         );
+    }
+
+    #[test]
+    fn a_new_skill_gets_its_folder_and_starter_text() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let path = super::create_skill(dir.path(), "plan").unwrap();
+
+        assert_eq!(path, dir.path().join("skills/plan/SKILL.md"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "---\nname: plan\ndescription: \n---\n\n# plan\n"
+        );
+        assert_eq!(
+            list_skills(dir.path()).unwrap(),
+            [Skill {
+                name: "plan".into(),
+                description: "".into(),
+                path,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_skill_name_with_spaces_slashes_or_capitals_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for name in ["my skill", "a/b", "Plan", "", "-x", "x-", ".."] {
+            assert!(
+                super::create_skill(dir.path(), name).is_err(),
+                "{name:?} was accepted"
+            );
+        }
+        assert!(list_skills(dir.path()).unwrap().is_empty());
+        assert!(!dir.path().join("skills/a").exists());
+    }
+
+    #[test]
+    fn an_existing_skill_name_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = create_skill(dir.path(), "plan", "---\nname: plan\n---\nMine.\n");
+
+        assert!(super::create_skill(dir.path(), "plan").is_err());
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "---\nname: plan\n---\nMine.\n"
+        );
+    }
+
+    #[test]
+    fn deleting_a_skill_removes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = create_skill(dir.path(), "plan", "---\nname: plan\n---\n");
+        std::fs::write(dir.path().join("skills/plan/notes.md"), "notes\n").unwrap();
+        create_skill(dir.path(), "tdd", "---\nname: tdd\n---\n");
+
+        delete_skill(&path).unwrap();
+
+        assert!(!dir.path().join("skills/plan").exists());
+        let names: Vec<String> = list_skills(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert_eq!(names, ["tdd"]);
     }
 }

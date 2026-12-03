@@ -1,15 +1,18 @@
 use std::path::PathBuf;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    Board, BoardMove, CLOSED_COLUMN, Comment, DiffSide, DraftComment, Issue, IssueDetail, Label,
-    MergeRequest, MrState, NO_STATUS_COLUMN, OPEN_COLUMN, Pipeline, Provider, ProviderKind,
-    RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago, matching_column,
-    normalize_color, origin, owned, parse_remote,
+    Board, BoardMove, CLOSED_COLUMN, Comment, CreatedMergeRequest, DiffSide, DraftComment, Issue,
+    IssueDetail, Label, MergeRequest, MrState, NO_STATUS_COLUMN, OPEN_COLUMN, Pipeline, Provider,
+    ProviderKind, RECENT_DAYS, ReviewOutcome, ReviewThread, ReviewVerdict, cli, days_ago,
+    matching_column, normalize_color, origin, owned, parse_created_merge_request,
+    parse_created_number, parse_remote,
 };
 
 const ISSUE_FRAGMENT: &str = r#"fragment issue on Issue { number title body url state closedAt
@@ -68,6 +71,10 @@ const BRANCH_SEARCH_LIMIT: u64 = 20;
 const OPEN_LIMIT: u64 = 100;
 const OPEN_FILTER: &str = "is:open";
 const CONVERSATION_PAGE_SIZE: u64 = 100;
+const CHECKS_GRACE: Duration = Duration::from_secs(15);
+const CHECKS_INTERVAL: Duration = Duration::from_secs(10);
+const CHECKS_CAP: Duration = Duration::from_secs(30 * 60);
+const NO_CHECKS: &str = "no checks reported";
 
 pub struct GitHub {
     pub repo: PathBuf,
@@ -596,12 +603,50 @@ pub fn parse_threads(json: &str) -> Result<Vec<ReviewThread>> {
         .collect())
 }
 
-pub fn parse_created_issue_number(stdout: &str) -> Result<u64> {
-    let url = stdout.trim().lines().last().unwrap_or_default();
-    url.rsplit('/')
-        .next()
-        .and_then(|number| number.parse().ok())
-        .with_context(|| format!("gh issue create printed no issue link: {url}"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checks {
+    None,
+    Pending,
+    Passed,
+    Failed,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Bucket {
+    Pass,
+    Fail,
+    Pending,
+    Skipping,
+    Cancel,
+}
+
+#[derive(Deserialize)]
+struct Check {
+    bucket: Bucket,
+}
+
+pub fn parse_checks(stdout: &str) -> Result<Checks> {
+    let checks: Vec<Check> = serde_json::from_str(stdout).context("read gh pr checks output")?;
+    let has = |bucket: Bucket| checks.iter().any(|check| check.bucket == bucket);
+    if checks.is_empty() {
+        return Ok(Checks::None);
+    }
+    if has(Bucket::Fail) || has(Bucket::Cancel) {
+        return Ok(Checks::Failed);
+    }
+    if has(Bucket::Pending) {
+        return Ok(Checks::Pending);
+    }
+    Ok(Checks::Passed)
+}
+
+fn checks_from(result: Result<String>) -> Result<Checks> {
+    match result {
+        Ok(stdout) => parse_checks(&stdout),
+        Err(error) if error.to_string().contains(NO_CHECKS) => Ok(Checks::None),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn with_scope_hint(error: anyhow::Error) -> anyhow::Error {
@@ -632,6 +677,31 @@ pub fn assign_to_me_args(id: u64) -> Vec<String> {
 
 pub fn mark_ready_args(number: u64) -> Vec<String> {
     owned(&["pr", "ready", &number.to_string()])
+}
+
+pub fn create_pull_request_args(
+    source: &str,
+    target: &str,
+    title: &str,
+    body: &str,
+) -> Vec<String> {
+    owned(&[
+        "pr", "create", "--head", source, "--base", target, "--title", title, "--body", body,
+    ])
+}
+
+pub fn merge_pull_request_args(number: u64) -> Vec<String> {
+    owned(&[
+        "pr",
+        "merge",
+        &number.to_string(),
+        "--merge",
+        "--delete-branch",
+    ])
+}
+
+pub fn pr_checks_args(number: u64) -> Vec<String> {
+    owned(&["pr", "checks", &number.to_string(), "--json", "bucket"])
 }
 
 pub fn add_item_args(target: &MoveTarget) -> Vec<String> {
@@ -814,6 +884,22 @@ impl GitHub {
         self.gh(&graphql_args(query, &vars))
     }
 
+    fn checks(&self, number: u64) -> Result<Checks> {
+        checks_from(self.gh(&pr_checks_args(number)))
+    }
+
+    fn settled_checks(&self, number: u64) -> Result<Checks> {
+        sleep(CHECKS_GRACE);
+        let started = Instant::now();
+        loop {
+            let checks = self.checks(number)?;
+            if checks != Checks::Pending || started.elapsed() >= CHECKS_CAP {
+                return Ok(checks);
+            }
+            sleep(CHECKS_INTERVAL);
+        }
+    }
+
     fn search(&self, filter: &str, first: u64) -> Result<Vec<MergeRequest>> {
         let query = search_query(&self.owner_repo()?, filter);
         let args = graphql_args(
@@ -840,7 +926,7 @@ impl Provider for GitHub {
     }
 
     fn create_issue(&self, title: &str, body: &str) -> Result<Issue> {
-        let number = parse_created_issue_number(&self.gh(&create_issue_args(title, body))?)?;
+        let number = parse_created_number(&self.gh(&create_issue_args(title, body))?)?;
         Ok(self.issue(number)?.issue)
     }
 
@@ -946,6 +1032,29 @@ impl Provider for GitHub {
     fn comment_on_issue(&self, id: u64, body: &str) -> Result<()> {
         let args = issue_comment_args(&self.owner_repo()?, id);
         self.gh_with_input(&args, &comment_input(body)).map(drop)
+    }
+
+    fn create_merge_request(
+        &self,
+        source: &str,
+        target: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<CreatedMergeRequest> {
+        parse_created_merge_request(
+            &self.gh(&create_pull_request_args(source, target, title, body))?,
+        )
+    }
+
+    fn merge_when_ready(&self, number: u64) -> Result<()> {
+        match self.settled_checks(number)? {
+            Checks::Failed => bail!("checks failed"),
+            Checks::Pending => {
+                log::info!("checks on #{number} still pending; not merging");
+                Ok(())
+            }
+            Checks::None | Checks::Passed => self.gh(&merge_pull_request_args(number)).map(drop),
+        }
     }
 }
 
@@ -1257,7 +1366,7 @@ mod tests {
     #[test]
     fn the_created_issue_number_comes_from_the_printed_link() {
         let stdout = "Creating issue in acme/shop\n\nhttps://github.com/acme/shop/issues/42\n";
-        assert_eq!(parse_created_issue_number(stdout).unwrap(), 42);
+        assert_eq!(parse_created_number(stdout).unwrap(), 42);
     }
 
     #[test]
@@ -1607,5 +1716,76 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["bob", "alice", "carol"]
         );
+    }
+
+    #[test]
+    fn create_pull_request_args_name_head_base_title_and_body() {
+        assert_eq!(
+            create_pull_request_args("rcs/x", "main", "Update plan", "Body"),
+            [
+                "pr",
+                "create",
+                "--head",
+                "rcs/x",
+                "--base",
+                "main",
+                "--title",
+                "Update plan",
+                "--body",
+                "Body",
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_pull_request_args_use_a_merge_commit_and_delete_the_branch() {
+        assert_eq!(
+            merge_pull_request_args(7),
+            ["pr", "merge", "7", "--merge", "--delete-branch"]
+        );
+    }
+
+    #[test]
+    fn checks_are_read_as_none_pending_passed_or_failed() {
+        assert_eq!(parse_checks("[]").unwrap(), Checks::None);
+        assert_eq!(
+            parse_checks(r#"[{"bucket":"pass"},{"bucket":"pending"}]"#).unwrap(),
+            Checks::Pending
+        );
+        assert_eq!(
+            parse_checks(r#"[{"bucket":"pass"},{"bucket":"skipping"}]"#).unwrap(),
+            Checks::Passed
+        );
+        assert_eq!(
+            parse_checks(r#"[{"bucket":"pass"},{"bucket":"fail"}]"#).unwrap(),
+            Checks::Failed
+        );
+        assert_eq!(
+            parse_checks(r#"[{"bucket":"cancel"},{"bucket":"pass"}]"#).unwrap(),
+            Checks::Failed
+        );
+    }
+
+    #[test]
+    fn a_gh_error_without_checks_reported_is_no_checks() {
+        let result = Err(anyhow!(
+            "gh failed: no checks reported on the 'rcs/x' branch"
+        ));
+
+        assert_eq!(checks_from(result).unwrap(), Checks::None);
+    }
+
+    #[test]
+    fn any_other_gh_error_stays_an_error() {
+        let result = Err(anyhow!("gh failed: not logged in"));
+
+        assert!(checks_from(result).is_err());
+    }
+
+    #[test]
+    fn checks_output_with_a_failure_is_failed() {
+        let result = Ok(r#"[{"bucket":"pass"},{"bucket":"fail"}]"#.to_string());
+
+        assert_eq!(checks_from(result).unwrap(), Checks::Failed);
     }
 }
