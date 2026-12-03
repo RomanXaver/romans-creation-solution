@@ -700,8 +700,14 @@ pub fn merge_pull_request_args(number: u64) -> Vec<String> {
     ])
 }
 
-pub fn squash_merge_args(_number: u64) -> Vec<String> {
-    todo!()
+pub fn squash_merge_args(number: u64) -> Vec<String> {
+    owned(&[
+        "pr",
+        "merge",
+        &number.to_string(),
+        "--squash",
+        "--delete-branch",
+    ])
 }
 
 pub fn pr_checks_args(number: u64) -> Vec<String> {
@@ -1061,8 +1067,8 @@ impl Provider for GitHub {
         }
     }
 
-    fn merge(&self, _number: u64) -> Result<()> {
-        todo!()
+    fn merge(&self, number: u64) -> Result<()> {
+        self.gh(&squash_merge_args(number)).map(drop)
     }
 }
 

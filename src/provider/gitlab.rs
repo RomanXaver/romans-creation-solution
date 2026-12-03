@@ -555,8 +555,15 @@ pub fn merge_when_ready_args(number: u64) -> Vec<String> {
     ])
 }
 
-pub fn squash_merge_args(_number: u64) -> Vec<String> {
-    todo!()
+pub fn squash_merge_args(number: u64) -> Vec<String> {
+    owned(&[
+        "mr",
+        "merge",
+        &number.to_string(),
+        "--squash",
+        "--remove-source-branch",
+        "--yes",
+    ])
 }
 
 pub fn general_note(verdict: ReviewVerdict, body: &str) -> String {
@@ -954,8 +961,8 @@ impl Provider for GitLab {
         self.glab(&merge_when_ready_args(number)).map(drop)
     }
 
-    fn merge(&self, _number: u64) -> Result<()> {
-        todo!()
+    fn merge(&self, number: u64) -> Result<()> {
+        self.glab(&squash_merge_args(number)).map(drop)
     }
 }
 

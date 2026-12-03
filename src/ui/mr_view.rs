@@ -8,8 +8,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, h_resizable, resizable_panel,
-    resize_handle, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, h_resizable,
+    resizable_panel, resize_handle, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -63,6 +63,7 @@ pub struct MergeRequestsView {
     loading: bool,
     fetched: bool,
     marking_ready: Option<u64>,
+    merging: Option<u64>,
     error: Option<SharedString>,
     diff: Entity<DiffPane>,
     conversation: Vec<Comment>,
@@ -76,6 +77,7 @@ pub struct MergeRequestsView {
     detail_task: Task<()>,
     address_task: Task<()>,
     ready_task: Task<()>,
+    merge_task: Task<()>,
     comments_task: Task<()>,
     description_drag: Option<Pixels>,
     _subscriptions: Vec<Subscription>,
@@ -111,12 +113,15 @@ fn can_resolve_conflicts(mr: &MergeRequest) -> bool {
     mr.has_conflicts && !mr.from_fork
 }
 
-pub fn merge_blocked(_mr: &MergeRequest) -> bool {
-    todo!()
+pub fn merge_blocked(mr: &MergeRequest) -> bool {
+    mr.has_conflicts || mr.pipeline == Pipeline::Failed
 }
 
-pub fn merge_steps(_mr: &MergeRequest) -> Vec<MergeStep> {
-    todo!()
+pub fn merge_steps(mr: &MergeRequest) -> Vec<MergeStep> {
+    if mr.draft {
+        return vec![MergeStep::MarkReady, MergeStep::Merge];
+    }
+    vec![MergeStep::Merge]
 }
 
 fn pane_side(side: DiffSide) -> PaneSide {
@@ -220,6 +225,7 @@ impl MergeRequestsView {
             loading: false,
             fetched: false,
             marking_ready: None,
+            merging: None,
             error: None,
             diff,
             conversation: Vec::new(),
@@ -233,6 +239,7 @@ impl MergeRequestsView {
             detail_task: Task::ready(()),
             address_task: Task::ready(()),
             ready_task: Task::ready(()),
+            merge_task: Task::ready(()),
             comments_task: Task::ready(()),
             description_drag: None,
             _subscriptions: subscriptions,
@@ -584,6 +591,48 @@ impl MergeRequestsView {
         });
     }
 
+    fn merge(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mr) = self.find(number) else {
+            return;
+        };
+        let steps = merge_steps(mr);
+        self.merging = Some(number);
+        cx.notify();
+        let repo = self.repo_path.clone();
+        let merge = cx.background_spawn(async move {
+            let provider = provider::for_repo(&repo)?;
+            for step in steps {
+                match step {
+                    MergeStep::MarkReady => provider.mark_ready(number)?,
+                    MergeStep::Merge => provider.merge(number)?,
+                }
+            }
+            anyhow::Ok(())
+        });
+        self.merge_task = cx.spawn_in(window, async move |this, cx| {
+            let result = merge.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.merging = None;
+                match result {
+                    Ok(()) => {
+                        window.push_notification(
+                            Notification::success(format!("#{number} merged")),
+                            cx,
+                        );
+                        this.refresh(window, cx);
+                    }
+                    Err(err) => show_error(
+                        &mut this.error,
+                        format!("Could not merge #{number}: {err:#}"),
+                        window,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        });
+    }
+
     fn render_row(&self, ix: usize, mr: &MergeRequest, cx: &Context<Self>) -> AnyElement {
         let number = mr.number;
         let can_address = mr.unresolved_threads > 0;
@@ -644,7 +693,8 @@ impl MergeRequestsView {
                             })
                             .when(mr.draft, |this| {
                                 this.child(self.ready_button(("ready", number), number, cx))
-                            }),
+                            })
+                            .child(self.merge_button(("merge", number), mr, cx)),
                     ),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.select(number, window, cx)))
@@ -730,6 +780,22 @@ impl MergeRequestsView {
             .on_click(cx.listener(move |this, _, window, cx| this.mark_ready(number, window, cx)))
     }
 
+    fn merge_button(
+        &self,
+        id: impl Into<ElementId>,
+        mr: &MergeRequest,
+        cx: &Context<Self>,
+    ) -> Button {
+        let number = mr.number;
+        Button::new(id)
+            .label("Merge")
+            .small()
+            .outline()
+            .disabled(merge_blocked(mr))
+            .loading(self.merging == Some(number))
+            .on_click(cx.listener(move |this, _, window, cx| this.merge(number, window, cx)))
+    }
+
     fn render_detail(&self, cx: &Context<Self>) -> AnyElement {
         let Some(mr) = self.selected_mr() else {
             return task_view::placeholder("Select a merge request", cx);
@@ -759,6 +825,7 @@ impl MergeRequestsView {
                     .when(can_resolve_conflicts(mr), |this| {
                         this.child(self.resolve_button("resolve-selected", mr, cx))
                     })
+                    .child(self.merge_button("merge-selected", mr, cx))
                     .child(self.review_button("review-selected", mr, cx)),
             )
             .child(
