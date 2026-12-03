@@ -872,14 +872,19 @@ impl MergeRequestsView {
             .size_full()
             .child(
                 v_flex()
-                    .id("mr-detail-top")
                     .flex_none()
                     .max_h(relative(DETAIL_TOP_SHARE))
-                    .overflow_y_scroll()
-                    .child(section("Details", cx).border_t_0().child(details))
+                    .overflow_hidden()
+                    .child(
+                        section("Details", cx)
+                            .border_t_0()
+                            .debug_selector(|| "mr-details".into())
+                            .child(details),
+                    )
                     .when(!mr.body.trim().is_empty(), |this| {
                         this.child(
-                            section("Description", cx).child(self.render_description(mr, cx)),
+                            shrinking_section("Description", cx)
+                                .child(self.render_description(mr, cx)),
                         )
                     })
                     .child(self.render_conversation(mr.number, cx)),
@@ -899,6 +904,8 @@ impl MergeRequestsView {
             .unwrap_or_else(|| panes::size(Pane::MrDescription, cx));
         let description = div()
             .id("mr-description")
+            .debug_selector(|| "mr-description".into())
+            .min_h_0()
             .max_h(height)
             .overflow_y_scroll()
             .px_3()
@@ -934,6 +941,7 @@ impl MergeRequestsView {
             ),
         );
         v_flex()
+            .min_h_0()
             .child(description)
             .child(bottom_edge)
             .into_any_element()
@@ -962,10 +970,11 @@ impl MergeRequestsView {
                     comment.body.clone(),
                 ))
         });
-        section("Conversation", cx)
+        shrinking_section("Conversation", cx)
             .child(
                 v_flex()
                     .id("mr-conversation")
+                    .min_h_0()
                     .max_h(px(CONVERSATION_HEIGHT))
                     .overflow_y_scroll()
                     .px_3()
@@ -1003,6 +1012,10 @@ fn section(title: &'static str, cx: &App) -> Div {
                 .text_color(cx.theme().muted_foreground)
                 .child(title),
         )
+}
+
+fn shrinking_section(title: &'static str, cx: &App) -> Div {
+    section(title, cx).flex_shrink(1.).min_h_0()
 }
 
 impl EventEmitter<MrEvent> for MergeRequestsView {}
@@ -1257,6 +1270,55 @@ mod tests {
             [MergeStep::MarkReady, MergeStep::Merge]
         );
         assert_eq!(merge_steps(&merge_request()), [MergeStep::Merge]);
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_the_description_leaves_the_other_sections_in_place(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(None, None, cx);
+        });
+        let (window, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        MergeRequestsView::new(
+                            PathBuf::from("/nonexistent"),
+                            "repo".into(),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            })
+            .unwrap();
+        let cx = gpui_kit::VisualTestContext::from_window(window, cx).into_mut();
+        cx.simulate_resize(gpui_kit::size(px(900.), px(600.)));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.open = vec![MergeRequest {
+                body: (1..=60).map(|line| format!("Line {line}\n\n")).collect(),
+                ..merge_request()
+            }];
+            view.selected = Some(12);
+            view.conversation = (1..=8).map(|_| comment("bob", "Looks good")).collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let details = cx.debug_bounds("mr-details").unwrap();
+        let description = cx.debug_bounds("mr-description").unwrap();
+
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: description.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-120.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        assert_eq!(cx.debug_bounds("mr-details").unwrap(), details);
+        assert_eq!(cx.debug_bounds("mr-description").unwrap(), description);
     }
 
     #[test]
